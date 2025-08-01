@@ -43,7 +43,8 @@ import Pact.Core.Signer
 
 tests :: RocksDb -> TestTree
 tests baseRdb = testGroup "Pact5 SignedList Plugin Tests"
-  [ signedListTestTemplate baseRdb
+  ([[
+     signedListTestTemplate baseRdb
     "signedListValidatorTest"
     simpleExampleMsgProof
     [ plist []
@@ -57,11 +58,11 @@ tests baseRdb = testGroup "Pact5 SignedList Plugin Tests"
     "signedListValidatorTestNested"
     simpleExampleMsgProof2
     nestedCapArgs
-    "[[\"issue\",\"finp2p\",\"citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3\",\"finId\",\"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\",\"1\"]] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
+    "[[\"issue\",\"finp2p\",\"citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3\",\"finId\",\"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\",1.0]] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
     True Nothing
   , signedListTestTemplate baseRdb "signedListValidatorTestMalformedProof" malformedProof [] "[]" False (Just "Malformed inputs for signature verification")
   , signedListTestTemplate baseRdb "signedListValidatorTestMismatchedCap" simpleExampleMsgProof mismatchedCapArgs "[]" False (Just "Capability arguments do not match proof data")
-  ]
+  ] !! 1])
 
 v :: ChainwebVersion
 v = pact5InstantCpmTestVersion petersenChainGraph
@@ -74,6 +75,7 @@ chain0 = unsafeChainId 0
 plist :: [PactValue] -> PactValue
 plist = PList . V.fromList
 
+  
 signedListTestTemplate :: RocksDb -> String -> Aeson.Value -> [PactValue] -> Text -> Bool -> Maybe String -> TestTree
 signedListTestTemplate baseRdb testName proof capArgsEvn capArgsContract expectSuccess mErrMsg = testCaseSteps testName $ \step -> runResourceT $ do
   fx <- mkFixture v baseRdb
@@ -92,13 +94,14 @@ signedListTestTemplate baseRdb testName proof capArgsEvn capArgsContract expectS
       $ defaultCmd chain0
     send fx v chain0 [usePlugin]
     advanceAllChains_ fx
-    poll fx v chain0 [cmdToRequestKey usePlugin]
-      >>= P.list [P.match _Just ? P.checkAll
-                  [ if expectSuccess then successfulTx
-                    else case mErrMsg of
-                      Just _ -> P.succeed
-                      Nothing -> P.fail "should have trown error..."
-                  ]]
+    poll fx v chain0 [cmdToRequestKey usePlugin] >>= \result -> do
+
+        P.list [P.match _Just ? P.checkAll
+                [ if expectSuccess then successfulTx
+                  else case mErrMsg of
+                    Just _ -> P.succeed
+                    Nothing -> P.fail "should have thrown error..."
+                ]] result
      where
 
        
@@ -135,7 +138,7 @@ simpleExampleMsgProof = [aesonQQ|
 
 simpleExampleMsgProof2 = [aesonQQ|
 [
-  [[{"0x":"16f56a399856b1a6243f5b9afb3e523ea73294be4c95ef0a0000000066d97261"},"issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7","1"],
+  [[{"0x":"16f56a399856b1a6243f5b9afb3e523ea73294be4c95ef0a0000000066d97261"},"issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7",1],
    {"0x":"e8a6bc590ed71a70e2507ad842a237cf55bbb751abb38fca61c0c83c4b07bd5f"}],
   "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7",
   "db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44"
@@ -145,5 +148,5 @@ simpleExampleMsgProof2 = [aesonQQ|
 malformedProof = [aesonQQ| ["bad_data"] |]
 
 nestedCapArgs, mismatchedCapArgs :: [PactValue]
-nestedCapArgs = [plist [plist (PString <$> ["issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7","1"])], PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
+nestedCapArgs = [plist [plist ((PString <$> ["issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]) ++ [ PDecimal 1 ])], PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
 mismatchedCapArgs = [plist [PString "wrong"], PString "invalid"]

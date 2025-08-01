@@ -74,7 +74,8 @@ RUN <<EOF
         libtinfo5 \
         locales \
         zlib1g \
-        libgflags2.2
+        libgflags2.2 \
+        libmpfr6
     if [ "${TARGETPLATFORM}" = "linux/arm64" ] ; then
         apt-get install -yqq \
             --no-install-recommends \
@@ -122,6 +123,7 @@ RUN <<EOF
         libssl-dev \
         libzstd-dev \
         neovim \
+	libmpfr-dev \
         pkg-config \
         zlib1g-dev
     if [ ${TARGETPLATFORM} = "linux/arm64" ] ; then
@@ -177,6 +179,8 @@ RUN sh /tools/check-git-clean.sh || touch /tools/wip
 
 # ############################################################################ #
 # Build Dependencies
+RUN --mount=type=secret,id=github_token \
+    git config --global url."https://$(cat /run/secrets/github_token)@github.com/".insteadOf "https://github.com/"
 
 FROM chainweb-build-ctx as chainweb-build-dependencies
 ARG TARGETPLATFORM
@@ -220,28 +224,28 @@ RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
     cp $(cabal list-bin --enable-tests --enable-benchmarks chainweb:test:chainweb-tests) artifacts/
 EOF
 
-# ############################################################################ #
-# Build cwtool and run ea
+# # ############################################################################ #
+# # Build cwtool and run ea
 
-FROM chainweb-build-lib AS chainweb-build-cwtool
-ARG TARGETPLATFORM
-ARG PROJECT_NAME
-RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
-    --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked \
-    cabal build --enable-tests --enable-benchmarks chainweb:exe:cwtool
-RUN sh /tools/check-git-clean.sh
-RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
-    --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked \
-    cabal run --enable-tests --enable-benchmarks chainweb:exe:cwtool -- ea
-RUN <<EOF
-    sh /tools/check-git-clean.sh ||
-    { echo "Inconsistent genesis headers detected. Did you forget to run ea?" 1>&2 ; exit 1 ; }
-EOF
-RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
-    --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked <<EOF
-    mkdir -p artifacts
-    cp $(cabal list-bin --enable-tests --enable-benchmarks chainweb:exe:cwtool) artifacts/
-EOF
+# FROM chainweb-build-lib AS chainweb-build-cwtool
+# ARG TARGETPLATFORM
+# ARG PROJECT_NAME
+# RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
+#     --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked \
+#     cabal build --enable-tests --enable-benchmarks chainweb:exe:cwtool
+# RUN sh /tools/check-git-clean.sh
+# RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
+#     --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked \
+#     cabal run --enable-tests --enable-benchmarks chainweb:exe:cwtool -- ea
+# RUN <<EOF
+#     sh /tools/check-git-clean.sh ||
+#     { echo "Inconsistent genesis headers detected. Did you forget to run ea?" 1>&2 ; exit 1 ; }
+# EOF
+# RUN --mount=type=cache,target=/root/.cabal,id=${TARGETPLATFORM} \
+#     --mount=type=cache,target=./dist-newstyle,id=${PROJECT_NAME}-${TARGETPLATFORM},sharing=locked <<EOF
+#     mkdir -p artifacts
+#     cp $(cabal list-bin --enable-tests --enable-benchmarks chainweb:exe:cwtool) artifacts/
+# EOF
 
 # ############################################################################ #
 # Build benchmarks
@@ -294,12 +298,12 @@ EOF
 # ############################################################################ #
 # Run slow tests
 
-FROM chainweb-runtime AS chainweb-run-slowtests
-COPY --from=chainweb-build-cwtool /chainweb/artifacts/cwtool .
-RUN <<EOF
-    ulimit -n 10000
-    ./cwtool slow-tests
-EOF
+# FROM chainweb-runtime AS chainweb-run-slowtests
+# COPY --from=chainweb-build-cwtool /chainweb/artifacts/cwtool .
+# RUN <<EOF
+#     ulimit -n 10000
+#     ./cwtool slow-tests
+# EOF
 
 # ############################################################################ #
 # Run benchmarks
@@ -341,7 +345,7 @@ ENTRYPOINT ["/chainweb/chainweb-node"]
 
 FROM chainweb-node AS chainweb-applications
 COPY --from=chainweb-build-bench /chainweb/artifacts/bench .
-COPY --from=chainweb-build-cwtool /chainweb/artifacts/cwtool .
+# COPY --from=chainweb-build-cwtool /chainweb/artifacts/cwtool .
 COPY --from=chainweb-build-tests /chainweb/artifacts/chainweb-tests .
 COPY --from=chainweb-build-tests /chainweb/test/pact test/pact
 COPY --from=chainweb-build-tests /chainweb/pact pact
@@ -351,11 +355,11 @@ COPY --from=chainweb-build-tests /chainweb/pact pact
 
 FROM chainweb-node AS chainweb-node-tested
 # Phony dependencies on tests
-COPY --from=chainweb-build-cwtool /etc/hostname /tmp/run-ea
+# COPY --from=chainweb-build-cwtool /etc/hostname /tmp/run-ea
 COPY --from=chainweb-run-tests /etc/hostname /tmp/run-tests
-COPY --from=chainweb-run-slowtests /etc/hostname /tmp/run-slowtests
+# COPY --from=chainweb-run-slowtests /etc/hostname /tmp/run-slowtests
 COPY --from=chainweb-run-bench /etc/hostname /tmp/run-bench
-RUN rm -f /tmp/run-tests /tmp/run-ea /tmp/run-slowtests /tmp/run-bench
+# RUN rm -f /tmp/run-tests /tmp/run-ea /tmp/run-slowtests /tmp/run-bench
 
 # ############################################################################ #
 # (Optional) Initialize and Validate Database

@@ -30,6 +30,7 @@ import Data.Function ((&))
 
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import qualified Data.Text.IO as Text
 import qualified Data.Text.Encoding as TextEnc
 import qualified Data.Vector as V
 import qualified Data.ByteString as BS
@@ -51,6 +52,9 @@ import Pact.Types.Term (objectMapToListWith)
 import Pact.Types.Gas
 
 import Chainweb.VerifierPlugin (VerifierPlugin(..), chargeGas)
+
+import Control.Monad.ST.Unsafe
+import Control.Monad.Trans.Class
 
 --------------------------------------------------------------------------------
 -- Gas Charging Parameters
@@ -109,6 +113,13 @@ plugin = VerifierPlugin $ \_ proof caps gasRef -> do
           chargeGas gasRef (perItemGas gp)
           pure (TextEnc.encodeUtf8 t, [PLiteral (LString t)])
 
+        PLiteral (LDecimal t) -> do
+          chargeGas gasRef (perItemGas gp)
+          pure (TextEnc.encodeUtf8 (Text.pack (show t)), [PLiteral (LDecimal t)])
+  
+
+          
+
         PList l -> do
           chargeGas gasRef (perItemGas gp)
           (c, l') <- mapAndUnzipM foldHashList (V.toList l)
@@ -120,11 +131,13 @@ plugin = VerifierPlugin $ \_ proof caps gasRef -> do
 
   (msgHashBS, strippedMsgParts) <- foldHashList (PList msgParts)
 
-  unless (strippedMsgParts == [capMsgParts] && pubKeyTxt == capPubKeyTxt) $
-     throwError $ VerifierError $ "Capability arguments do not match proof data: "
+  unless (strippedMsgParts == [capMsgParts] && pubKeyTxt == capPubKeyTxt) $ do
+     let errMsg = "Capability arguments do not match proof data: "
                   <> Text.pack (show strippedMsgParts)
                   <> " vs "
                   <> Text.pack (show [capMsgParts])
+     lift $ unsafeIOToST (Text.putStrLn errMsg)
+     throwError $ VerifierError $ errMsg
 
   -- Signature verification
   chargeGas gasRef (sigVerificationGas gp)
