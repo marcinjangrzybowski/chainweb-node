@@ -1,6 +1,7 @@
 {-# LANGUAGE ImportQualifiedPost #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
+{-# LANGUAGE RecordWildCards #-}
 
 module Chainweb.Test.Pact5.SignedListPluginTests (tests) where
 
@@ -38,31 +39,7 @@ import Pact.Core.Capabilities
 import Pact.Core.Verifiers
 import Pact.Core.Signer
 
-
 -- | Test suite
-
-tests :: RocksDb -> TestTree
-tests baseRdb = testGroup "Pact5 SignedList Plugin Tests"
-  ([[
-     signedListTestTemplate baseRdb
-    "signedListValidatorTest"
-    simpleExampleMsgProof
-    [ plist []
-    , PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
-    "[] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
-    True
-    Nothing
-
-    
-  , signedListTestTemplate baseRdb
-    "signedListValidatorTestNested"
-    simpleExampleMsgProof2
-    nestedCapArgs
-    "[[\"issue\",\"finp2p\",\"citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3\",\"finId\",\"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\",1.0]] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
-    True Nothing
-  , signedListTestTemplate baseRdb "signedListValidatorTestMalformedProof" malformedProof [] "[]" False (Just "Malformed inputs for signature verification")
-  , signedListTestTemplate baseRdb "signedListValidatorTestMismatchedCap" simpleExampleMsgProof mismatchedCapArgs "[]" False (Just "Capability arguments do not match proof data")
-  ] !! 1])
 
 v :: ChainwebVersion
 v = pact5InstantCpmTestVersion petersenChainGraph
@@ -70,23 +47,69 @@ v = pact5InstantCpmTestVersion petersenChainGraph
 chain0 :: ChainId
 chain0 = unsafeChainId 0
 
--- | Common helper functions
+-- | Record type describing each test case
+data SignedListTest = SignedListTest
+  { sltName           :: String
+  , sltProof          :: Aeson.Value
+  , sltCapArgsEnv     :: [PactValue]
+  , sltCapArgsContract:: Text
+  , sltExpectSuccess  :: Bool
+  , sltExpectedErrMsg :: Maybe String
+  }
+
+-- | Test suite definition
+tests :: RocksDb -> TestTree
+tests baseRdb = testGroup "Pact5 SignedList Plugin Tests" $ map (signedListTestTemplate baseRdb)
+  [ SignedListTest "signedListValidatorTest"
+      simpleExampleMsgProof
+      [plist [], PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
+      "[] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
+      True
+      Nothing
+
+  , SignedListTest "signedListValidatorTest-transfer"
+      transferProof
+      [plist [], PString "02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"]
+      "[] \"02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca\""
+      True
+      Nothing
+
+  , SignedListTest "signedListValidatorTestNested"
+      simpleExampleMsgProof2
+      nestedCapArgs
+      "[[\"issue\",\"finp2p\",\"citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3\",\"finId\",\"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\",1.0]] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
+      True
+      Nothing
+
+  , SignedListTest "signedListValidatorTestMalformedProof"
+      malformedProof
+      []
+      "[]"
+      False
+      (Just "Malformed inputs for signature verification")
+
+  , SignedListTest "signedListValidatorTestMismatchedCap"
+      simpleExampleMsgProof
+      mismatchedCapArgs
+      "[]"
+      False
+      (Just "Capability arguments do not match proof data")
+  ]
 
 plist :: [PactValue] -> PactValue
 plist = PList . V.fromList
 
-  
-signedListTestTemplate :: RocksDb -> String -> Aeson.Value -> [PactValue] -> Text -> Bool -> Maybe String -> TestTree
-signedListTestTemplate baseRdb testName proof capArgsEvn capArgsContract expectSuccess mErrMsg = testCaseSteps testName $ \step -> runResourceT $ do
+signedListTestTemplate :: RocksDb -> SignedListTest -> TestTree
+signedListTestTemplate baseRdb SignedListTest{..} = testCaseSteps sltName $ \step -> runResourceT $ do
   fx <- mkFixture v baseRdb
   liftIO $ do
     deployContract fx step
     step "use plugin"
-    prf <- case Aeson.fromJSON proof of
+    prf <- case Aeson.fromJSON sltProof of
       Aeson.Success p -> pure p
       _ -> assertFailure "Failed to decode proof JSON"
 
-    let cap = CapToken (QualifiedName "K" (ModuleName "m" (Just (NamespaceName "free")))) capArgsEvn
+    let cap = CapToken (QualifiedName "K" (ModuleName "m" (Just (NamespaceName "free")))) sltCapArgsEnv
     usePlugin <- buildTextCmd v
       $ set cbRPC (mkExec' "(free.m.x)")
       $ set cbVerifiers [Verifier (VerifierName "signed_list") prf [SigCapability cap]]
@@ -95,36 +118,32 @@ signedListTestTemplate baseRdb testName proof capArgsEvn capArgsContract expectS
     send fx v chain0 [usePlugin]
     advanceAllChains_ fx
     poll fx v chain0 [cmdToRequestKey usePlugin] >>= \result -> do
+      P.list [P.match _Just ? P.checkAll
+              [ if sltExpectSuccess then successfulTx
+                else case sltExpectedErrMsg of
+                  Just _ -> P.succeed
+                  Nothing -> P.fail "should have thrown error..."
+              ]] result
+  where
+    deployContract :: Fixture -> Step -> IO ()
+    deployContract fx step = do
+      step "deploy contract"
+      deploy <- buildTextCmd v
+        $ set cbGasLimit (GasLimit (Gas 100000))
+        $ set cbRPC (mkExec' $ mconcat
+            [ "(namespace 'free)"
+            , "(module m G"
+            , "(defcap G () true)"
+            , "(defcap K (asset-id:list dst-fin-id:string) (enforce-verifier 'signed_list))"
+            , "(defun x () (with-capability (K ", sltCapArgsContract ,") 1)))"
+            ])
+        $ defaultCmd chain0
+      send fx v chain0 [deploy]
+      advanceAllChains_ fx
+      poll fx v chain0 [cmdToRequestKey deploy] >>= P.list [P.match _Just successfulTx]
 
-        P.list [P.match _Just ? P.checkAll
-                [ if expectSuccess then successfulTx
-                  else case mErrMsg of
-                    Just _ -> P.succeed
-                    Nothing -> P.fail "should have thrown error..."
-                ]] result
-     where
 
-       
-     deployContract :: Fixture -> Step -> IO ()
-     deployContract fx step = do
-       step "deploy contract"
-       deploy <- buildTextCmd v
-         $ set cbGasLimit (GasLimit (Gas 100000))
-         $ set cbRPC (mkExec' $ mconcat
-             [ "(namespace 'free)"
-             , "(module m G"
-             , "(defcap G () true)"
-             , "(defcap K (asset-id:list dst-fin-id:string) (enforce-verifier 'signed_list))"
-             , "(defun x () (with-capability (K ", capArgsContract ,") 1)))"
-             ])
-         $ defaultCmd chain0
-       send fx v chain0 [deploy]
-       advanceAllChains_ fx
-       poll fx v chain0 [cmdToRequestKey deploy]
-         >>= P.list [P.match _Just successfulTx]
-
-       
--- | Test data
+-- -- | Test data
 
 simpleExampleMsgProof, simpleExampleMsgProof2, malformedProof :: Aeson.Value
 simpleExampleMsgProof = [aesonQQ|
@@ -150,3 +169,294 @@ malformedProof = [aesonQQ| ["bad_data"] |]
 nestedCapArgs, mismatchedCapArgs :: [PactValue]
 nestedCapArgs = [plist [plist ((PString <$> ["issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]) ++ [ PDecimal 1 ])], PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
 mismatchedCapArgs = [plist [PString "wrong"], PString "invalid"]
+
+
+transferProof :: Aeson.Value
+transferProof = [aesonQQ|[
+  [{"0x":"2706f86799aff21e6958122405b482d52103143babbb86814971a2a3ff41e295"},
+   {"0x":"de9bf75a44f24ebc60f46bcb0ffe252042fc11ab83d034f2a4f429e87d9861c2"}]
+  ,"02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"
+  ,"4b050c9401512fcd813841e4eb470f040924b917d3dd661e88a504f4f49741e45088292ca98972ddd5b3451e4c767a2910b87fd463a9be29680abda8d55712ab"]
+|]
+
+
+------- OLD ----
+
+-- {-# LANGUAGE ImportQualifiedPost #-}
+-- {-# LANGUAGE OverloadedStrings #-}
+-- {-# LANGUAGE QuasiQuotes #-}
+
+-- module Chainweb.Test.Pact5.SignedListPluginTests (tests) where
+
+-- import Control.Lens
+-- import Control.Monad.IO.Class
+-- import Control.Monad.Trans.Resource
+
+-- import Data.Aeson qualified as Aeson
+-- import Data.Vector qualified as V
+
+-- import Data.Text (Text)
+
+-- import Data.Aeson.QQ.Simple
+
+-- import PropertyMatchers ((?))
+-- import PropertyMatchers qualified as P
+-- import Test.Tasty
+-- import Test.Tasty.HUnit (testCaseSteps, assertFailure)
+
+-- import Chainweb.Graph
+-- import Chainweb.Storage.Table.RocksDB (RocksDb)
+-- import Chainweb.Test.Pact5.CmdBuilder
+-- import Chainweb.Test.Pact5.CutFixture (advanceAllChains_)
+-- import Chainweb.Test.Pact5.RemotePactTest hiding (tests)
+-- import Chainweb.Test.Pact5.Utils
+-- import Chainweb.Test.TestVersions
+-- import Chainweb.Test.Utils
+
+-- import Chainweb.Version
+-- import Pact.Core.Command.Types
+-- import Pact.Core.Gas
+-- import Pact.Core.Names
+-- import Pact.Core.PactValue
+-- import Pact.Core.Capabilities
+-- import Pact.Core.Verifiers
+-- import Pact.Core.Signer
+
+
+-- -- | Test suite
+
+-- tests :: RocksDb -> TestTree
+-- tests baseRdb = testGroup "Pact5 SignedList Plugin Tests"
+--   ([[
+--      signedListTestTemplate baseRdb
+--     "signedListValidatorTest"
+--     simpleExampleMsgProof
+--     [ plist []
+--     , PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
+--     "[] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
+--     True
+--     Nothing
+
+--     , signedListTestTemplate baseRdb
+--     "signedListValidatorTest-transfer"
+--     transferProof
+--     [ plist []
+--     , PString "02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"]
+--     "[] \"02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca\""
+--     True
+--     Nothing
+    
+--   , signedListTestTemplate baseRdb
+--     "signedListValidatorTestNested"
+--     simpleExampleMsgProof2
+--     nestedCapArgs
+--     "[[\"issue\",\"finp2p\",\"citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3\",\"finId\",\"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\",1.0]] \"02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7\""
+--     True Nothing
+--   , signedListTestTemplate baseRdb "signedListValidatorTestMalformedProof" malformedProof [] "[]" False (Just "Malformed inputs for signature verification")
+--   , signedListTestTemplate baseRdb "signedListValidatorTestMismatchedCap" simpleExampleMsgProof mismatchedCapArgs "[]" False (Just "Capability arguments do not match proof data")
+--   ] !! k | k <- [0,2,3,4]])
+
+-- v :: ChainwebVersion
+-- v = pact5InstantCpmTestVersion petersenChainGraph
+
+-- chain0 :: ChainId
+-- chain0 = unsafeChainId 0
+
+-- -- | Common helper functions
+
+-- plist :: [PactValue] -> PactValue
+-- plist = PList . V.fromList
+
+  
+-- signedListTestTemplate :: RocksDb -> String -> Aeson.Value -> [PactValue] -> Text -> Bool -> Maybe String -> TestTree
+-- signedListTestTemplate baseRdb testName proof capArgsEvn capArgsContract expectSuccess mErrMsg = testCaseSteps testName $ \step -> runResourceT $ do
+--   fx <- mkFixture v baseRdb
+--   liftIO $ do
+--     deployContract fx step
+--     step "use plugin"
+--     prf <- case Aeson.fromJSON proof of
+--       Aeson.Success p -> pure p
+--       _ -> assertFailure "Failed to decode proof JSON"
+
+--     let cap = CapToken (QualifiedName "K" (ModuleName "m" (Just (NamespaceName "free")))) capArgsEvn
+--     usePlugin <- buildTextCmd v
+--       $ set cbRPC (mkExec' "(free.m.x)")
+--       $ set cbVerifiers [Verifier (VerifierName "signed_list") prf [SigCapability cap]]
+--       $ set cbGasLimit (GasLimit (Gas 100000))
+--       $ defaultCmd chain0
+--     send fx v chain0 [usePlugin]
+--     advanceAllChains_ fx
+--     poll fx v chain0 [cmdToRequestKey usePlugin] >>= \result -> do
+
+--         P.list [P.match _Just ? P.checkAll
+--                 [ if expectSuccess then successfulTx
+--                   else case mErrMsg of
+--                     Just _ -> P.succeed
+--                     Nothing -> P.fail "should have thrown error..."
+--                 ]] result
+--      where
+
+       
+--      deployContract :: Fixture -> Step -> IO ()
+--      deployContract fx step = do
+--        step "deploy contract"
+--        deploy <- buildTextCmd v
+--          $ set cbGasLimit (GasLimit (Gas 100000))
+--          $ set cbRPC (mkExec' $ mconcat
+--              [ "(namespace 'free)"
+--              , "(module m G"
+--              , "(defcap G () true)"
+--              , "(defcap K (asset-id:list dst-fin-id:string) (enforce-verifier 'signed_list))"
+--              , "(defun x () (with-capability (K ", capArgsContract ,") 1)))"
+--              ])
+--          $ defaultCmd chain0
+--        send fx v chain0 [deploy]
+--        advanceAllChains_ fx
+--        poll fx v chain0 [cmdToRequestKey deploy]
+--          >>= P.list [P.match _Just successfulTx]
+
+       
+-- -- -- | Test data
+
+-- simpleExampleMsgProof, simpleExampleMsgProof2, malformedProof :: Aeson.Value
+-- simpleExampleMsgProof = [aesonQQ|
+-- [
+--   [{"0x":"faf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825d"},
+--    {"0x":"e8a6bc590ed71a70e2507ad842a237cf55bbb751abb38fca61c0c83c4b07bd5f"}],
+--   "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7",
+--   "db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44"
+-- ]
+-- |]
+
+-- simpleExampleMsgProof2 = [aesonQQ|
+-- [
+--   [[{"0x":"16f56a399856b1a6243f5b9afb3e523ea73294be4c95ef0a0000000066d97261"},"issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7",1],
+--    {"0x":"e8a6bc590ed71a70e2507ad842a237cf55bbb751abb38fca61c0c83c4b07bd5f"}],
+--   "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7",
+--   "db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44"
+-- ]
+-- |]
+
+-- malformedProof = [aesonQQ| ["bad_data"] |]
+
+-- nestedCapArgs, mismatchedCapArgs :: [PactValue]
+-- nestedCapArgs = [plist [plist ((PString <$> ["issue","finp2p","citi:102:d0c3eb56-0fff-4670-adfd-ad291a4314c3","finId","02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]) ++ [ PDecimal 1 ])], PString "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"]
+-- mismatchedCapArgs = [plist [PString "wrong"], PString "invalid"]
+
+
+-- transferProof :: Aeson.Value
+-- transferProof = [aesonQQ|[
+--   [{"0x":"2706f86799aff21e6958122405b482d52103143babbb86814971a2a3ff41e295"},
+--    {"0x":"de9bf75a44f24ebc60f46bcb0ffe252042fc11ab83d034f2a4f429e87d9861c2"}]
+--   ,"02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"
+--   ,"4b050c9401512fcd813841e4eb470f040924b917d3dd661e88a504f4f49741e45088292ca98972ddd5b3451e4c767a2910b87fd463a9be29680abda8d55712ab"]
+-- |]
+
+-- -- -- old :
+-- -- -- 02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7 319581118dc6e2af7a5d92b5e149bed108bd03f2c214371ff28d9ca81206ad60 db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44
+
+-- -- -- new transfer generated 1 :
+-- -- -- 02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca abd12ca3744f739f590383440837882c962ed43c2688aacd3056886dcf3487af 4b050c9401512fcd813841e4eb470f040924b917d3dd661e88a504f4f49741e45088292ca98972ddd5b3451e4c767a2910b87fd463a9be29680abda8d55712ab
+
+-- -- -- new transfer generated 2 :
+-- -- -- 0373338d69b2cf7f82ffb873eb6da18dfd1e970faf964e532981d9325ff5b3c038 abd12ca3744f739f590383440837882c962ed43c2688aacd3056886dcf3487af 4b050c9401512fcd813841e4eb470f040924b917d3dd661e88a504f4f49741e45088292ca98972ddd5b3451e4c767a2910b87fd463a9be29680abda8d55712ab
+  
+-- -- -- tranferMsg = [aesonQQ|{
+-- -- --   "signature": "4b050c9401512fcd813841e4eb470f040924b917d3dd661e88a504f4f49741e45088292ca98972ddd5b3451e4c767a2910b87fd463a9be29680abda8d55712ab",
+-- -- --   "template": {
+-- -- --     "hash": "abd12ca3744f739f590383440837882c962ed43c2688aacd3056886dcf3487af",
+-- -- --     "hashGroups": [
+-- -- --       {
+-- -- --         "fields": [
+-- -- --           {
+-- -- --             "name": "nonce",
+-- -- --             "type": "bytes",
+-- -- --             "value": "4d8e60c359592c37f3ad830c497b1363db817d54901f0010000000006851bea9"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "operation",
+-- -- --             "type": "string",
+-- -- --             "value": "transfer"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "assetType",
+-- -- --             "type": "string",
+-- -- --             "value": "finp2p"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "assetId",
+-- -- --             "type": "string",
+-- -- --             "value": "lsegpoc1-sellside-1:102:19c1d156-20cb-44dc-9975-99b72b01a5b3"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "srcAccountType",
+-- -- --             "type": "string",
+-- -- --             "value": "finId"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "srcAccount",
+-- -- --             "type": "string",
+-- -- --             "value": "0373338d69b2cf7f82ffb873eb6da18dfd1e970faf964e532981d9325ff5b3c038"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "dstAccountType",
+-- -- --             "type": "string",
+-- -- --             "value": "finId"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "dstAccount",
+-- -- --             "type": "string",
+-- -- --             "value": "02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "amount",
+-- -- --             "type": "string",
+-- -- --             "value": "10"
+-- -- --           }
+-- -- --         ],
+-- -- --         "hash": "de9bf75a44f24ebc60f46bcb0ffe252042fc11ab83d034f2a4f429e87d9861c2"
+-- -- --       },
+-- -- --       {
+-- -- --         "fields": [
+-- -- --           {
+-- -- --             "name": "assetType",
+-- -- --             "type": "string",
+-- -- --             "value": "fiat"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "assetId",
+-- -- --             "type": "string",
+-- -- --             "value": "USD"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "srcAccountType",
+-- -- --             "type": "string",
+-- -- --             "value": "finId"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "srcAccount",
+-- -- --             "type": "string",
+-- -- --             "value": "02fd8306e3c1ad2a769fbb3947720af4be92c4a1a43b5198664eb428f3872695ca"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "dstAccountType",
+-- -- --             "type": "string",
+-- -- --             "value": "finId"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "dstAccount",
+-- -- --             "type": "string",
+-- -- --             "value": "0373338d69b2cf7f82ffb873eb6da18dfd1e970faf964e532981d9325ff5b3c038"
+-- -- --           },
+-- -- --           {
+-- -- --             "name": "amount",
+-- -- --             "type": "string",
+-- -- --             "value": "1000000"
+-- -- --           }
+-- -- --         ],
+-- -- --         "hash": "2706f86799aff21e6958122405b482d52103143babbb86814971a2a3ff41e295"
+-- -- --       }
+-- -- --     ],
+-- -- --     "type": "hashList"
+-- -- --   }
+-- -- -- }|]

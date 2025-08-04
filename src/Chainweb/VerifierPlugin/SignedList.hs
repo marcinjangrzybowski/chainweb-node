@@ -24,18 +24,22 @@
 
 module Chainweb.VerifierPlugin.SignedList (plugin) where
 
-import Control.Monad (unless, mapAndUnzipM, guard)
+import Control.Monad (unless, guard)
 import Control.Monad.Except
 import Data.Function ((&))
 
 import qualified Data.Set as Set
+import Data.Semigroup (stimes)
+import Data.Decimal (Decimal)
+import Data.Text (Text)
 import qualified Data.Text as Text
-import qualified Data.Text.IO as Text
 import qualified Data.Text.Encoding as TextEnc
 import qualified Data.Vector as V
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Short as SBS
+
+
 import Data.ByteArray (convert)
 import Crypto.Hash (hashWith, SHA3_256(..))
 import qualified Crypto.Hash as Hash
@@ -53,8 +57,8 @@ import Pact.Types.Gas
 
 import Chainweb.VerifierPlugin (VerifierPlugin(..), chargeGas)
 
-import Control.Monad.ST.Unsafe
-import Control.Monad.Trans.Class
+import Data.STRef
+import Control.Monad.ST
 
 --------------------------------------------------------------------------------
 -- Gas Charging Parameters
@@ -62,7 +66,7 @@ import Control.Monad.Trans.Class
 data GasParams = GasParams
   { baseGas          :: Gas  -- Initial validation gas cost
   , perItemGas       :: Gas  -- Gas per message part
-  , hashOpGas        :: Gas  -- Gas per hashing operation
+  , hashedByteGas      :: Gas  -- Gas per byte hashing
   , sigVerificationGas :: Gas -- Fixed cost for signature verification
   }
 
@@ -71,9 +75,80 @@ gasParams :: GasParams
 gasParams = GasParams
   { baseGas            = 100
   , perItemGas         = 50
-  , hashOpGas          = 200
-  , sigVerificationGas = 20000
+  , hashedByteGas      = 20
+  , sigVerificationGas = 200
   }
+
+
+data HashListNode =
+    HLNString Text
+  | HLNDecimal Decimal
+  | HLNHash BS.ByteString
+  | HLNList [HashListNode]
+  deriving (Eq, Show)
+
+data HashList = HLList [HashListNode] | HLHash BS.ByteString
+  deriving (Eq, Show)
+
+parseHashList :: PactValue -> Either Text HashList
+parseHashList (PList vec) = HLList <$> traverse parseHashListNode (V.toList vec)
+parseHashList (PObject om) = case objectMapToListWith (,) om of
+  [("0x", PLiteral (LString hexStr))] -> 
+    case hexToBS (TextEnc.encodeUtf8 hexStr) of
+      Just bs -> Right $ HLHash bs
+      Nothing -> Left $ "Malformed hex encoding: " <> hexStr
+  _ -> Left $ "Malformed binary object at top-level, expected exactly one key '0x', got: " <> Text.pack (show om)
+parseHashList v = Left $ "Expected a list or binary object at the top-level, got: " <> Text.pack (show v)
+
+parseHashListNode :: PactValue -> Either Text HashListNode
+parseHashListNode = \case
+  PLiteral (LString t) -> Right $ HLNString t
+  PLiteral (LDecimal d) -> Right $ HLNDecimal d
+
+  PObject om -> case objectMapToListWith (,) om of
+    [("0x", PLiteral (LString hexStr))] -> 
+      case hexToBS (TextEnc.encodeUtf8 hexStr) of
+        Just bs -> Right $ HLNHash bs
+        Nothing -> Left $ "Malformed hex encoding: " <> hexStr
+    _ -> Left $ "Malformed binary object, expected exactly one key '0x', got: " <> (Text.pack (show om))
+
+  PList lst -> HLNList <$> traverse parseHashListNode (V.toList lst)
+
+  v -> Left $ "Invalid PactValue type for hashing: " <> Text.pack (show v)
+
+
+-- Folding hash function operating in the top-level monad with direct gas charging
+foldHashList :: forall s . GasParams -> STRef s Gas -> HashList -> ExceptT VerifierError (ST s) (BS.ByteString, PactValue)
+foldHashList gp gasRef = \case
+  HLHash bs -> pure (bs, PList V.empty)
+
+  HLList nodes -> do
+    (chunks, strippedNodes) <- unzip <$> traverse foldNode nodes
+    let concatenated = BS.concat chunks
+    chargeGas gasRef ((BS.length concatenated) `stimes` (hashedByteGas gp))
+    pure (hashSHA3 concatenated, PList (V.catMaybes $ V.fromList (strippedNodes)))
+
+  where
+    foldNode :: HashListNode -> ExceptT VerifierError (ST s) (BS.ByteString, Maybe PactValue)
+    foldNode (HLNString t) = do
+      let bs = TextEnc.encodeUtf8 t
+      chargeGas gasRef (perItemGas gp)
+      pure (bs, Just (PLiteral (LString t)))
+
+    foldNode (HLNDecimal d) = do
+      let bs = TextEnc.encodeUtf8 (Text.pack (show d))
+      chargeGas gasRef (perItemGas gp)
+      pure (bs, Just (PLiteral (LDecimal d)))
+
+    foldNode (HLNHash bs) = pure (bs, Nothing)
+
+    foldNode (HLNList ns) = do
+      (bs, pv) <- foldHashList gp gasRef (HLList ns)
+      pure (bs, Just pv)
+
+    hashSHA3 :: BS.ByteString -> BS.ByteString
+    hashSHA3 = convert . hashWith SHA3_256
+
 
 --------------------------------------------------------------------------------
 -- Plugin Entry Point
@@ -99,45 +174,17 @@ plugin = VerifierPlugin $ \_ proof caps gasRef -> do
       | [PList lst, PLiteral (LString pk), PLiteral (LString sig)] <- V.toList vec -> pure (lst, pk, sig)
     _ -> throwError $ VerifierError "Proof must be: [message parts, pubKey, sig]"
 
-  -- Recursive hashing and gas charging
-  let foldHashList = \case
-        PObject om -> case objectMapToListWith (,) om of
-          [("0x", PLiteral (LString b))] -> case hexToBS (TextEnc.encodeUtf8 b) of
-            Just b' -> do
-              chargeGas gasRef (hashOpGas gp)
-              pure (b', [])
-            Nothing -> throwError $ VerifierError "Malformed hex in object"
-          _ -> throwError $ VerifierError "Malformed object in msg"
+  parsedMsgParts <- case parseHashList (PList msgParts) of
+    Right hl -> pure hl
+    Left err -> throwError $ VerifierError $ "Parsing hash list failed: " <> err
 
-        PLiteral (LString t) -> do
-          chargeGas gasRef (perItemGas gp)
-          pure (TextEnc.encodeUtf8 t, [PLiteral (LString t)])
+  (msgHashBS, strippedMsgParts) <- foldHashList gp gasRef parsedMsgParts
 
-        PLiteral (LDecimal t) -> do
-          chargeGas gasRef (perItemGas gp)
-          pure (TextEnc.encodeUtf8 (Text.pack (show t)), [PLiteral (LDecimal t)])
-  
-
-          
-
-        PList l -> do
-          chargeGas gasRef (perItemGas gp)
-          (c, l') <- mapAndUnzipM foldHashList (V.toList l)
-          let hashed = convert $ hashWith SHA3_256 (BS.concat c)
-          chargeGas gasRef (hashOpGas gp)
-          pure (hashed, [PList (V.fromList (concat l'))])
-
-        _ -> throwError $ VerifierError "Invalid type in msg parts"
-
-  (msgHashBS, strippedMsgParts) <- foldHashList (PList msgParts)
-
-  unless (strippedMsgParts == [capMsgParts] && pubKeyTxt == capPubKeyTxt) $ do
-     let errMsg = "Capability arguments do not match proof data: "
-                  <> Text.pack (show strippedMsgParts)
-                  <> " vs "
-                  <> Text.pack (show [capMsgParts])
-     lift $ unsafeIOToST (Text.putStrLn errMsg)
-     throwError $ VerifierError $ errMsg
+  unless (strippedMsgParts == capMsgParts && pubKeyTxt == capPubKeyTxt) $
+    throwError $ VerifierError $ "Capability arguments do not match proof data: "
+                                <> Text.pack (show strippedMsgParts)
+                                <> " vs "
+                                <> Text.pack (show capMsgParts)
 
   -- Signature verification
   chargeGas gasRef (sigVerificationGas gp)
