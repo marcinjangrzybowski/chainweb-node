@@ -28,7 +28,7 @@ import Data.Text (Text)
 import GHC.Generics
 import Pact.Core.Capabilities
 import Pact.Core.Guards
-import Pact.Core.Verifiers (Verifier, ParsedVerifierProof)
+import Pact.Core.Verifiers
 import Pact.Core.Command.RPC
 import Pact.Core.ChainData
 import Pact.Core.Gas.Types
@@ -45,7 +45,7 @@ import Data.Maybe
 import Pact.Core.Command.Crypto
 import Pact.Core.Command.Util
 import qualified Data.Text as T
-import Pact.Core.Names (Field(..), QualifiedName, DefPactId)
+import Pact.Core.Names (Field(..), QualifiedName(..), ModuleName(..), NamespaceName(..), DefPactId, VerifierName(..))
 import Pact.Core.PactValue
 import Pact.Core.Signer
 import qualified Data.Set as Set
@@ -57,6 +57,7 @@ import Control.Monad
 import Data.Vector qualified as Vector
 import Data.Map.Strict qualified as Map
 import Data.Aeson qualified as Aeson
+
 
 type TextKeyPair = (Text,Text)
 
@@ -185,6 +186,105 @@ defaultCmd cid = CmdBuilder
   , _cbTTL = TTLSeconds 300 -- 5 minutes
   , _cbCreationTime = Nothing
   }
+
+
+-- | Example verifier value for the @signed_list@ verifier plugin.
+--
+-- This uses a minimal proof consisting of two pre-hashed message
+-- parts, along with a public key and signature that correspond to the
+-- provided capability arguments.  It can be used in tests that need a
+-- concrete 'Verifier' exercising the 'SignedList' verifier.
+exampleSignedListVerifier :: Verifier ParsedVerifierProof
+exampleSignedListVerifier = Verifier (VerifierName "signed_list") proof [SigCapability cap]
+  where
+
+    l = PList $ Vector.fromList [ PObject (Map.singleton (Field "0x") (PString msg0))
+          , PObject (Map.singleton (Field "0x") (PString msg1))
+          , PObject (Map.singleton (Field "0x") (PString (msg0 <> "11")))
+          , PObject (Map.singleton (Field "0x") (PString (msg0 <> "12")))
+          , PObject (Map.singleton (Field "0x") (PString (msg0 <> "13")))
+          , PObject (Map.singleton (Field "0x") (PString (msg0 <> "15")))
+          ]
+    
+    proof = ParsedVerifierProof $ PList $ Vector.fromList
+      [ PList $ Vector.fromList
+          (take 7 [ l
+          , l
+          , l
+          , l
+          , l
+          , l
+          , l
+          , l
+          , l
+          ])
+      , PString pubKey
+      , PString sig
+      ]
+
+    pubKey = "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"
+    sig    = "db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44"
+    msg0   = "faf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825d"
+    msg1   = "e8a6bc590ed71a70e2507ad842a237cf55bbb751abb38fca61c0c83c4b07bd5f"
+
+    cap = CapToken qn [PList $ Vector.fromList (take 7 $ repeat (PList $ Vector.empty)) , PString pubKey]
+    qn  = QualifiedName "K" (ModuleName "m" (Just (NamespaceName "free")))
+
+
+-- | Generate an @n@-deep tree with @m@ branches per level, placing the same
+-- hashed message string in every leaf.  Leaves are encoded as
+-- @{'0x': <hash>}@ objects to mirror the format used by
+-- 'exampleSignedListVerifier'.
+mkSignedListTree :: Int -> Int -> Int -> Int -> Text -> PactValue
+mkSignedListTree l 0 _ 0 h = PList $ Vector.replicate l (PString h)
+mkSignedListTree l 0 _ 1 _ = PList $ Vector.fromList 
+ [PObject (Map.fromList [("0x", PString
+                           (mconcat
+                             (replicate l "faf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825dfaf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825d")))])] 
+mkSignedListTree l 0 _ 2 _ = PList $ Vector.replicate l 
+ (PObject (Map.fromList [("0x",
+            PString ("faf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825dfaf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825d"))]))
+mkSignedListTree l d m k h =
+  PList $ Vector.replicate m (mkSignedListTree l (d - 1) m k h)
+
+-- | Variant of 'exampleSignedListVerifier' that uses a nested tree of hashed
+-- message parts as its proof element.  The tree has depth @n@ and @m@ branches
+-- at every level, with identical hashes in all leaves.
+exampleSignedListVerifierTree :: Int -> Int -> Int -> Int -> Verifier ParsedVerifierProof
+exampleSignedListVerifierTree l n m k =
+  Verifier (VerifierName "signed_list") proof [SigCapability cap]
+  where
+    proof = ParsedVerifierProof $ PList $ Vector.fromList
+      [ val
+      , PString pubKey
+      , PString sig
+      ]
+
+    val = mkSignedListTree l n m k msg0
+
+    pubKey = "02fd7923740a775c95ce17e9bb7239ff9096689f70db9263a7efb9a9ad08e9fed7"
+    sig    = "db96110667579fd876c6b74d8fd848d29d0fb22f114c912202661010a27ef5087b3c9e33fc9af83e1f025e7d180612c7fc0c5f847a61e348dd35309855b29a44"
+    msg0   = "faf3fd67e908cd840298a6f3523631716d4c8df06d69c9a32415f59eaa56825d"
+
+    cap = CapToken qn [val , PString pubKey]
+    qn  = QualifiedName "K" (ModuleName "m" (Just (NamespaceName "free")))
+
+
+-- | Default builder.
+verifierCmd :: Int -> Int -> Int -> Chainweb.ChainId -> CmdBuilder
+verifierCmd l m k cid = CmdBuilder
+  { _cbSigners = [mkEd25519Signer' sender00 []]
+  , _cbVerifiers = [exampleSignedListVerifierTree l 3 m k]
+  , _cbRPC = mkExec' "1"
+  , _cbNonce = Nothing
+  , _cbChainId = chainIdToText cid
+  , _cbSender = "sender00"
+  , _cbGasLimit = GasLimit (Gas 10_000)
+  , _cbGasPrice = GasPrice 0.000_1
+  , _cbTTL = TTLSeconds 300 -- 5 minutes
+  , _cbCreationTime = Nothing
+  }
+
 
 -- | Build parsed + verified Pact command
 -- TODO: Use the new `assertPact4Command` function.

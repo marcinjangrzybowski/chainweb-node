@@ -259,6 +259,7 @@ library
         , Chainweb.VerifierPlugin
         , Chainweb.VerifierPlugin.Allow
         , Chainweb.VerifierPlugin.SignedList
+        , Chainweb.VerifierPlugin.SignedList.Gen
         , Chainweb.VerifierPlugin.Hyperlane.Announcement
         , Chainweb.VerifierPlugin.Hyperlane.Binary
         , Chainweb.VerifierPlugin.Hyperlane.Message
@@ -376,6 +377,7 @@ library
         , async >= 2.2
         , attoparsec >= 0.13
         , base >= 4.12 && < 5
+        , base16
         , base16-bytestring >= 0.1
         , base64-bytestring-kadena == 0.1
         , binary >= 0.8
@@ -473,7 +475,8 @@ library
         , warp-tls >= 3.4
         , yaml >= 0.11
         , yet-another-logger >= 0.4.1
-
+    mixins:
+        base16 (Data.ByteString.Base16 as Data.ByteString.Base16Faster)
     if flag(ed25519)
         cpp-options: -DWITH_ED25519=1
     if flag(ghc-flags)
@@ -905,4 +908,6 @@ benchmark bench
         , unordered-containers
         , vector >= 0.12.2
         , yaml >= 0.11
+        , directory
+        , filepath
         , property-matchers ^>= 0.4

@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Criterion param-sweep viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- Vega / Vega-Lite / Embed (no build step) -->
+<script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
+<script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
+<script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
+<style>
+  :root { --fg:#222; --muted:#666; --bg:#fff; --br:8px; }
+  body { font-family: system-ui, sans-serif; margin: 2rem; color: var(--fg); background: var(--bg); }
+  h1 { margin: 0 0 0.25rem 0; }
+  .muted { color: var(--muted); }
+  .pane { display: grid; gap: 1rem; grid-template-columns: 280px 1fr; align-items: start; }
+  .card { border: 1px solid #eee; border-radius: var(--br); padding: 1rem; }
+  .controls label { display:block; margin: 0.4rem 0 0.1rem; font-weight: 600; }
+  .row { display:flex; gap: 0.5rem; align-items:center; flex-wrap: wrap; }
+  input[type="file"] { display: none; }
+  .filelabel { padding: 0.4rem 0.6rem; border: 1px solid #ddd; border-radius: var(--br); cursor: pointer; }
+  .pill { border: 1px solid #ddd; border-radius: 999px; padding: 0.25rem 0.6rem; }
+  .charts { display: grid; gap: 1rem; }
+  .small { font-size: 0.9rem; }
+  .footer { margin-top: 1rem; }
+  code { background: #f7f7f7; padding: 0.1rem 0.2rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>applyCmd5V – parameter sweep</h1>
+  <div class="muted small">Interactive viewer for Criterion <code>--json</code> output</div>
+
+  <div class="pane">
+    <div class="card controls">
+      <div class="row">
+        <label for="file">Load <code>bench.json</code></label>
+        <label class="filelabel" for="file">Choose file…</label>
+        <input id="file" type="file" accept=".json,application/json" />
+        <button id="loadDefault" class="pill" title="Fetch bench.json from same directory">Load bench.json</button>
+      </div>
+
+      <label>Benchmark group filter</label>
+      <input id="nameFilter" type="text" placeholder="e.g. Pact5Verifier-params" style="width:100%" />
+
+      <label>Metric</label>
+      <div class="row">
+        <label class="pill"><input type="radio" name="metric" value="mean" checked /> mean</label>
+        <label class="pill"><input type="radio" name="metric" value="median" /> median</label>
+        <label class="pill"><input type="radio" name="metric" value="p95" /> p95</label>
+        <label class="pill"><input type="radio" name="metric" value="stddev" /> stddev</label>
+      </div>
+
+      <label>Scale</label>
+      <div class="row">
+        <label class="pill"><input type="radio" name="scale" value="linear" checked /> linear</label>
+        <label class="pill"><input type="radio" name="scale" value="log" /> log</label>
+      </div>
+
+      <label>Units</label>
+      <div class="row">
+        <label class="pill"><input type="radio" name="units" value="us" checked /> μs</label>
+        <label class="pill"><input type="radio" name="units" value="ms" /> ms</label>
+        <label class="pill"><input type="radio" name="units" value="ns" /> ns</label>
+      </div>
+
+      <div class="row footer">
+        <button id="downloadCsv" class="pill">Download tidy CSV</button>
+        <span class="muted small" id="status"></span>
+      </div>
+
+      <div class="small muted" style="margin-top:1rem;line-height:1.4">
+        Notes:<br/>
+        • We compute per‑iteration times from <code>reportMeasured[].measTime / measIters</code> and aggregate (mean/median/p95/stddev). :contentReference[oaicite:3]{index=3}<br/>
+        • Parameter tags are parsed from the benchmark name like <code>…i01_j03</code>.<br/>
+      </div>
+    </div>
+
+    <div class="charts">
+      <div class="card"><h3 style="margin-top:0">Heatmap · time vs (i,j)</h3><div id="heatmap"></div></div>
+      <div class="card"><h3 style="margin-top:0">Lines · time vs j (one line per i)</h3><div id="lines"></div></div>
+    </div>
+  </div>
+
+<script>
+  // ---------- Small utilities ----------
+  const by = f => (a,b) => f(a) < f(b) ? -1 : f(a) > f(b) ? 1 : 0;
+  const mean = xs => xs.reduce((a,b)=>a+b,0)/Math.max(xs.length,1);
+  const stddev = xs => {
+    if (xs.length < 2) return 0;
+    const m = mean(xs);
+    const v = xs.reduce((a,b)=>a+(b-m)*(b-m),0)/(xs.length-1); // sample sd
+    return Math.sqrt(v);
+  };
+  const quantile = (xs, q) => {
+    if (xs.length === 0) return 0;
+    const ys = xs.slice().sort((a,b)=>a-b);
+    const idx = (ys.length - 1) * q;
+    const lo = Math.floor(idx), hi = Math.ceil(idx);
+    if (lo === hi) return ys[lo];
+    const f = idx - lo;
+    return ys[lo] * (1-f) + ys[hi] * f;
+  };
+
+  const unitFactors = { ns: 1e9, us: 1e6, ms: 1e3 }; // multiply seconds by factor
+
+  function parseCriterionJSON(raw) {
+    // Accept either {name,version,reports:[Report]} or [Report]
+    let reports = [];
+    if (Array.isArray(raw)) {
+      // Some tools might dump an array of reports directly
+      reports = raw.filter(r => r && r.reportName);
+    } else if (raw && Array.isArray(raw.reports)) {
+      reports = raw.reports;
+    } else {
+      throw new Error("Unrecognized JSON shape. Expect object with 'reports' or array of reports.");
+    }
+
+    // Pull the bits we need and compute per-iteration sample times (seconds)
+    const rows = [];
+    const rxIJ = /i(\d+)_j(\d+)/; // matches "…i01_j03"
+    for (const r of reports) {
+      const name = r.reportName || "";
+      const m = name.match(rxIJ);
+      if (!m) continue; // ignore non-param sweep benches
+      const i = Number(m[1]); const j = Number(m[2]);
+
+      const measured = (r.reportMeasured || []);
+      const perIterSec = measured
+        .map(mv => {
+          const iters = (mv[3] || 0);
+          const timeSec = (mv[0] || 0); // seconds
+          return iters > 0 ? timeSec / iters : NaN;
+        })
+        .filter(Number.isFinite);
+
+      if (perIterSec.length === 0) continue;
+
+      // Pre-compute aggregates in seconds
+      const agg = {
+        mean_s:   mean(perIterSec),
+        median_s: quantile(perIterSec, 0.5),
+        p95_s:    quantile(perIterSec, 0.95),
+        sd_s:     stddev(perIterSec),
+        n:        perIterSec.length,
+        name
+      };
+      rows.push({ i, j, ...agg });
+    }
+    return rows;
+  }
+
+  function withUnits(rows, units) {
+    const f = unitFactors[units] || 1e6;
+    return rows.map(r => ({
+      ...r,
+      mean:   r.mean_s   * f,
+      median: r.median_s * f,
+      p95:    r.p95_s    * f,
+      stddev: r.sd_s     * f,
+      units
+    }));
+  }
+
+  function tidyForCsv(rows) {
+    const header = ["name","i","j","n","mean","median","p95","stddev","units"];
+    const lines = [header.join(",")];
+    for (const r of rows) {
+      lines.push([r.name,r.i,r.j,r.n,r.mean,r.median,r.p95,r.stddev,r.units].join(","));
+    }
+    return lines.join("\n");
+  }
+
+  function render(rows, opts) {
+    const { metric, scale, units, nameFilter } = opts;
+    const filtered = rows.filter(r => nameFilter ? r.name.includes(nameFilter) : true);
+    if (filtered.length === 0) {
+      vegaEmbed("#heatmap", {data:{values:[]}, mark:"text", encoding:{}}, {actions:false});
+      vegaEmbed("#lines",   {data:{values:[]}, mark:"text", encoding:{}}, {actions:false});
+      document.getElementById("status").textContent = "No rows matched.";
+      return;
+    }
+    const unitLabel = units === "ns" ? "ns" : (units === "ms" ? "ms" : "μs");
+    const title = `${metric} (${unitLabel})`;
+
+    // Heatmap spec
+    const heat = {
+      $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+      data: { values: filtered },
+      mark: "rect",
+      width: { step: 40 }, height: { step: 40 },
+      encoding: {
+        x: { field: "i", type: "ordinal", title: "i" },
+        y: { field: "j", type: "ordinal", title: "j" },
+        color: {
+          field: metric, type: "quantitative", title,
+          scale: scale === "log" ? { type: "log" } : { type: "linear" }
+        },
+        tooltip: [
+          { field: "name", type: "nominal" },
+          { field: "i", type: "ordinal" },
+          { field: "j", type: "ordinal" },
+          { field: "n", type: "quantitative", title: "samples" },
+          { field: "mean", type: "quantitative", title: "mean ("+unitLabel+")", format: ".3f" },
+          { field: "median", type: "quantitative", title: "median ("+unitLabel+")", format: ".3f" },
+          { field: "p95", type: "quantitative", title: "p95 ("+unitLabel+")", format: ".3f" },
+          { field: "stddev", type: "quantitative", title: "sd ("+unitLabel+")", format: ".3f" }
+        ]
+      },
+      config: { view: { stroke: null } }
+    };
+
+    // Line chart spec (one line per i; x=j)
+       // ----- Lines · time vs j (one line per i)
+     const dataForLines = filtered
+       .filter(d => Number.isFinite(d[metric]) && (scale !== "log" || d[metric] > 0))
+       .sort((a, b) => (a.i - b.i) || (a.j - b.j)); // draw each series in j-order
+
+     const lines = {
+       $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+       data: { values: dataForLines },
+       mark: { type: "line", point: true },
+       width: 720,            // avoid container sizing pitfalls
+       height: 320,
+       encoding: {
+	 x: {
+	   field: "j",
+	   type: "quantitative",       // treat j as numeric
+	   title: "j",
+	   axis: { tickMinStep: 1 }
+	 },
+	 y: {
+	   field: metric,
+	   type: "quantitative",
+	   title,
+	   scale: scale === "log" ? { type: "log" } : { type: "linear" }
+	 },
+	 color: { field: "i", type: "nominal", title: "i" },
+	 detail: { field: "i" },               // ensure separate path per i
+	 order: { field: "j", type: "quantitative" },  // connect points in j-order
+	 tooltip: [
+	   { field: "name",   type: "nominal" },
+	   { field: "i",      type: "ordinal" },
+	   { field: "j",      type: "quantitative" },
+	   { field: metric,   type: "quantitative", title, format: ".3f" }
+	 ]
+       }
+     };
+
+     // Render with a catch to surface errors in the UI
+     vegaEmbed("#lines", lines, { actions: false })
+       .then(() => { /* ok */ })
+       .catch(e => {
+	 document.getElementById("status").textContent = "Lines error: " + e.message;
+	 console.error(e);
+       });
+
+
+    vegaEmbed("#heatmap", heat, {actions:false});
+    document.getElementById("status").textContent = `${filtered.length} rows`;
+  }
+
+  // ---------- Wire up controls ----------
+  let baseRows = [];   // in seconds
+  let rows = [];       // with units applied
+
+  async function loadFromFile(file) {
+    const text = await file.text();
+    const json = JSON.parse(text);
+    baseRows = parseCriterionJSON(json[2]);
+    rows = withUnits(baseRows, getUnits());
+    render(rows, currentOpts());
+  }
+
+  async function loadDefaultJson() {
+    const res = await fetch("bench.json", {cache:"no-store"});
+    if (!res.ok) throw new Error("bench.json not found next to this file");
+    const json = await res.json();
+    baseRows = parseCriterionJSON(json[2]);
+    rows = withUnits(baseRows, getUnits());
+    render(rows, currentOpts());
+  }
+
+  function getMetric() {
+    return document.querySelector('input[name="metric"]:checked').value;
+  }
+  function getScale() {
+    return document.querySelector('input[name="scale"]:checked').value;
+  }
+  function getUnits() {
+    return document.querySelector('input[name="units"]:checked').value;
+  }
+  function currentOpts() {
+    return {
+      metric: getMetric(),
+      scale:  getScale(),
+      units:  getUnits(),
+      nameFilter: document.getElementById("nameFilter").value.trim()
+    };
+  }
+
+  document.getElementById("file").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadFromFile(f).catch(err => alert(err.message));
+  });
+  document.getElementById("loadDefault").addEventListener("click", () => {
+    loadDefaultJson().catch(err => alert(err.message));
+  });
+
+  for (const id of ["metric","scale","units"]) {
+    document.querySelectorAll(`input[name="${id}"]`).forEach(el => {
+      el.addEventListener("change", () => {
+        if (id === "units") rows = withUnits(baseRows, getUnits());
+        render(rows, currentOpts());
+      });
+    });
+  }
+  document.getElementById("nameFilter").addEventListener("input", () => render(rows, currentOpts()));
+
+  document.getElementById("downloadCsv").addEventListener("click", () => {
+    if (!rows.length) return;
+    const csv = tidyForCsv(rows);
+    const url = URL.createObjectURL(new Blob([csv], {type:"text/csv"}));
+    const a = document.createElement("a");
+    a.href = url; a.download = "bench-tidy.csv"; a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // Render empty state
+  render([], currentOpts());
+</script>
+</body>
+</html>

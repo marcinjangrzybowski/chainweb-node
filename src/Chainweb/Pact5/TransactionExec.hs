@@ -44,6 +44,7 @@ module Chainweb.Pact5.TransactionExec
   , redeemGas
   , applyUpgrades
   , managedNamespacePolicy
+  , applyCmdNoVerifier
 
   -- * Utility
   , initialGasOf
@@ -434,6 +435,137 @@ applyCmd logger maybeGasLogger db txCtx txIdxInBlock spv initialGas cmd = do
                 }
   where
     !gasLimit = view (cmdPayload . pMeta . pmGasLimit) cmd
+
+-- | The main entry point to executing transactions. From here,
+-- 'applyCmd' assembles the command environment for a command,
+-- purchases gas for the command, executes the command, and
+-- redeems leftover gas.
+-- Note that crMetaData is intentionally left unset in this path;
+-- it's populated by `/poll`, when using `applyLocal`, or by the preflight
+-- codepath later.
+--
+applyCmdNoVerifier
+    :: forall logger. (Logger logger)
+    => logger
+      -- ^ Pact logger
+    -> Maybe logger
+      -- ^ Pact gas logger
+    -> PactDb CoreBuiltin Info
+      -- ^ Pact db environment
+    -> TxContext
+      -- ^ tx metadata
+    -> TxIdxInBlock
+    -> SPVSupport
+      -- ^ SPV support (validates cont proofs)
+    -> Gas
+      -- ^ initial gas cost
+    -> Command (Payload PublicMeta ParsedCode)
+      -- ^ command with payload to execute
+    -> IO (Either Pact5GasPurchaseFailure (CommandResult [TxLog ByteString] (Pact5.PactError Info)))
+applyCmdNoVerifier logger maybeGasLogger db txCtx txIdxInBlock spv initialGas cmd = do
+  logDebug_ logger $ "applyCmd: " <> sshow (_cmdHash cmd)
+  let defaultFlags = Set.fromList
+        [ FlagDisableRuntimeRTC
+        , FlagDisableHistoryInTransactionalMode
+        , FlagEnforceKeyFormats
+        , FlagRequireKeysetNs
+        ]
+  let flags = Set.unions [defaultFlags, guardDisablePact51Flags txCtx, guardDisablePact52And53Flags txCtx]
+
+  let gasLogsEnabled = maybe GasLogsDisabled (const GasLogsEnabled) maybeGasLogger
+  gasEnv <- mkTableGasEnv (MilliGasLimit $ gasToMilliGas $ gasLimit ^. _GasLimit) gasLogsEnabled
+  let !requestKey = cmdToRequestKey cmd
+  -- this process is "paid for", i.e. it's powered by a supply of gas that was
+  -- purchased by a user already. any errors here will result in the entire gas
+  -- supply being paid to the miner and the transaction failing, but still going
+  -- on-chain.
+  -- Todo: Do we even need this assuming we are passing in the same gas env?
+  let paidFor :: TransactionM logger EvalResult
+      paidFor = do
+        -- TODO: better "info" for this, for gas logs
+        chargeGas noInfo (GAConstant $ gasToMilliGas initialGas)
+
+        -- runVerifiers txCtx cmd
+
+        liftIO $ dumpGasLogs "applyCmd.paidFor.beforeRunPayload" (_cmdHash cmd) maybeGasLogger gasEnv
+        evalResult <- runPayload Transactional flags db spv [] managedNamespacePolicy gasEnv txCtx txIdxInBlock cmd
+        liftIO $ dumpGasLogs "applyCmd.paidFor.afterRunPayload" (_cmdHash cmd) maybeGasLogger gasEnv
+        return evalResult
+
+  eBuyGasResult <- do
+    if GasLimit initialGas > gasLimit
+    then do
+      pure $ Left (PurchaseGasTxTooBigForGasLimit requestKey)
+    else do
+      buyGas logger gasEnv db txCtx cmd >>= \case
+        Left buyGasError -> do
+          pure $ Left (BuyGasError requestKey buyGasError)
+        Right buyGasResult -> do
+          pure $ Right buyGasResult
+
+  case eBuyGasResult of
+    Left err -> do
+      pure (Left err)
+    Right buyGasResult -> do
+      let txEnv = TransactionEnv
+            { _txEnvGasEnv = gasEnv
+            , _txEnvLogger = logger
+            }
+      runExceptT (runReaderT (runTransactionM paidFor) txEnv) >>= \case
+        Left err -> do
+          -- if any error occurs during the transaction or verifiers, the output of the command is that error
+          -- and all of the gas is sent to the miner. only buying gas and sending it to the miner are recorded.
+          -- the Pact transaction is cancelled, and events and logs from the command are not recorded.
+          eRedeemGasResult <- redeemGas
+            logger db txCtx
+            (gasLimit ^. _GasLimit)
+            (_peDefPactId <$> _erExec buyGasResult)
+            cmd
+          case eRedeemGasResult of
+            Left redeemGasError -> do
+              pure (Left (RedeemGasError requestKey redeemGasError))
+            Right redeemGasResult -> do
+              return $ Right $ CommandResult
+                { _crReqKey = RequestKey $ _cmdHash cmd
+                , _crTxId = Nothing
+                , _crResult = PactResultErr err
+                -- all gas is used when a command fails
+                , _crGas = cmd ^. cmdPayload . pMeta . pmGasLimit . _GasLimit
+                , _crLogs = Just $ _erLogs buyGasResult <> _erLogs redeemGasResult
+                , _crContinuation = Nothing
+                , _crEvents = _erEvents buyGasResult <> _erEvents redeemGasResult
+                , _crMetaData = Nothing
+                }
+        Right payloadResult -> do
+          gasUsed <- milliGasToGas <$> readIORef (_geGasRef gasEnv)
+          -- return all unused gas to the user and send all used
+          -- gas to the miner.
+          eRedeemGasResult <- redeemGas
+            logger db txCtx
+            gasUsed
+            (_peDefPactId <$> _erExec buyGasResult)
+            cmd
+
+          case eRedeemGasResult of
+            Left redeemGasError -> do
+              pure (Left (RedeemGasError requestKey redeemGasError))
+            Right redeemGasResult -> do
+              -- ensure we include the events and logs from buyGas and redeemGas in the result
+              return $ Right $ CommandResult
+                { _crReqKey = RequestKey $ _cmdHash cmd
+                , _crTxId = _erTxId payloadResult
+                , _crResult =
+                    -- TODO: don't use `last` here for GHC 9.10 compat
+                    PactResultOk $ compileValueToPactValue $ last $ _erOutput payloadResult
+                , _crGas = gasUsed
+                , _crLogs = Just $ _erLogs buyGasResult <> _erLogs payloadResult <> _erLogs redeemGasResult
+                , _crContinuation = _erExec payloadResult
+                , _crEvents = _erEvents buyGasResult <> _erEvents payloadResult <> _erEvents redeemGasResult
+                , _crMetaData = Nothing
+                }
+  where
+    !gasLimit = view (cmdPayload . pMeta . pmGasLimit) cmd
+
 
 -- | Convert context to datatype for Pact environment using the
 -- current blockheight, referencing the parent header (not grandparent!)
