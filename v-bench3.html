@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Criterion param-sweep viewer</title>
+<title>Criterion param-sweep viewer · lines-only (meta-enabled)</title>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <!-- Vega / Vega-Lite / Embed (no build step) -->
 <script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
@@ -13,22 +13,25 @@
   body { font-family: system-ui, sans-serif; margin: 2rem; color: var(--fg); background: var(--bg); }
   h1 { margin: 0 0 0.25rem 0; }
   .muted { color: var(--muted); }
-  .pane { display: grid; gap: 1rem; grid-template-columns: 280px 1fr; align-items: start; }
+  .pane { display: grid; gap: 1rem; grid-template-columns: 320px 1fr; align-items: start; }
   .card { border: 1px solid #eee; border-radius: var(--br); padding: 1rem; }
-  .controls label { display:block; margin: 0.4rem 0 0.1rem; font-weight: 600; }
+  .controls label { display:block; margin: 0.4rem 0 0.25rem; font-weight: 600; }
   .row { display:flex; gap: 0.5rem; align-items:center; flex-wrap: wrap; }
   input[type="file"] { display: none; }
   .filelabel { padding: 0.4rem 0.6rem; border: 1px solid #ddd; border-radius: var(--br); cursor: pointer; }
-  .pill { border: 1px solid #ddd; border-radius: 999px; padding: 0.25rem 0.6rem; }
+  .pill { border: 1px solid #ddd; border-radius: 999px; padding: 0.25rem 0.6rem; background:#fff; cursor:pointer; }
   .charts { display: grid; gap: 1rem; }
   .small { font-size: 0.9rem; }
   .footer { margin-top: 1rem; }
   code { background: #f7f7f7; padding: 0.1rem 0.2rem; border-radius: 4px; }
+  select, input[type="text"] { width: 100%; padding: 0.35rem 0.5rem; border:1px solid #ddd; border-radius: var(--br); }
+  .grid-3 { display:grid; grid-template-columns: 1fr 1fr 1fr; gap:0.5rem; }
+  .hint { font-weight: 500; color:#444; }
 </style>
 </head>
 <body>
   <h1>applyCmd5V – parameter sweep</h1>
-  <div class="muted small">Interactive viewer for Criterion <code>--json</code> output</div>
+  <div class="muted small">Interactive viewer for Criterion <code>--json</code> output · lines-only · optional <code>meta.json</code> join</div>
 
   <div class="pane">
     <div class="card controls">
@@ -39,8 +42,15 @@
         <button id="loadDefault" class="pill" title="Fetch bench.json from same directory">Load bench.json</button>
       </div>
 
+      <div class="row" style="margin-top:0.25rem">
+        <label for="metaFile">Load <code>meta.json</code> (optional)</label>
+        <label class="filelabel" for="metaFile">Choose file…</label>
+        <input id="metaFile" type="file" accept=".json,application/json" />
+        <button id="loadMetaDefault" class="pill" title="Tries ench-artifacts/applyCmd5V/meta.json then bench-artifacts/applyCmd5V/meta.json">Load default meta.json</button>
+      </div>
+
       <label>Benchmark group filter</label>
-      <input id="nameFilter" type="text" placeholder="e.g. Pact5Verifier-params" style="width:100%" />
+      <input id="nameFilter" type="text" placeholder="e.g. Pact5Verifier-params" />
 
       <label>Metric</label>
       <div class="row">
@@ -63,6 +73,27 @@
         <label class="pill"><input type="radio" name="units" value="ns" /> ns</label>
       </div>
 
+      <div style="margin-top:0.75rem">
+        <div class="hint small">Line encodings (auto‑populated from data & meta)</div>
+        <div class="grid-3">
+          <div>
+            <label>Lines · X</label>
+            <select id="lineX"></select>
+          </div>
+          <div>
+            <label>Line = one per…</label>
+            <select id="lineSeries"></select>
+          </div>
+          <div>
+            <label>Color by</label>
+            <select id="colorField"></select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:0.5rem">
+          <button id="resetEncodings" class="pill">Reset encodings</button>
+        </div>
+      </div>
+
       <div class="row footer">
         <button id="downloadCsv" class="pill">Download tidy CSV</button>
         <span class="muted small" id="status"></span>
@@ -72,12 +103,12 @@
         Notes:<br/>
         • We compute per‑iteration times from <code>reportMeasured[].measTime / measIters</code> and aggregate (mean/median/p95/stddev).<br/>
         • Parameter tags are parsed from the benchmark name like <code>…i01_j03[_k02]</code> (third parameter optional).<br/>
+        • If <code>meta.json</code> is loaded and it provides fields <code>i/j/k</code>, they override the parsed indices (originals preserved as <code>i_ix/j_ix/k_ix</code>). Any extra fields are merged and available for color/series/X and CSV export.
       </div>
     </div>
 
     <div class="charts">
-      <div class="card"><h3 style="margin-top:0">Heatmap · time vs (i,j) <span class="muted">(faceted by k when present)</span></h3><div id="heatmap"></div></div>
-      <div class="card"><h3 style="margin-top:0">Lines · time vs j (one line per i; <span class="muted">color&nbsp;=&nbsp;k</span>)</h3><div id="lines"></div></div>
+      <div class="card"><h3 style="margin-top:0">Lines · time vs <span id="lblLineX">j</span> (<span class="muted">one line per <span id="lblSeries">i</span>; color&nbsp;=&nbsp;<span id="lblColor">k</span></span>)</h3><div id="lines"></div></div>
     </div>
   </div>
 
@@ -145,9 +176,35 @@
         n:        perIterSec.length,
         name
       };
-      rows.push({ i, j, k, ...agg });
+      rows.push({ i, j, k, i_ix:i, j_ix:j, k_ix:k, ...agg });
     }
     return rows;
+  }
+
+  function mergeMeta(rows, metaMap) {
+    if (!metaMap) return { rows, matched: 0, extraKeys: [] };
+    let matched = 0;
+    const extraKeysSet = new Set();
+    const merged = rows.map(r => {
+      const m = metaMap[r.name];
+      if (!m) return r;
+      matched++;
+      const out = { ...r };
+      // Preserve original parsed indices (already in i_ix/j_ix/k_ix), but allow meta override
+      for (const [k,v] of Object.entries(m)) {
+        if (k === 'i' || k === 'j' || k === 'k') {
+          out[k] = v; // override indices with meta-provided values
+        } else if (k === 'tag') {
+          out.tag = String(v);
+          extraKeysSet.add('tag');
+        } else {
+          out[k] = v;
+          extraKeysSet.add(k);
+        }
+      }
+      return out;
+    });
+    return { rows: merged, matched, extraKeys: [...extraKeysSet] };
   }
 
   function withUnits(rows, units) {
@@ -162,184 +219,206 @@
     }));
   }
 
+  function discoverFields(rows) {
+    const skip = new Set(['name','units','mean','median','p95','stddev','mean_s','median_s','p95_s','sd_s','n']);
+    const info = {};
+    for (const r of rows) {
+      for (const k of Object.keys(r)) {
+        if (skip.has(k)) continue;
+        const v = r[k];
+        if (v === null || v === undefined) continue;
+        if (!info[k]) info[k] = { name:k, numeric:true, integer:true, values:new Set() };
+        if (typeof v !== 'number') info[k].numeric = false;
+        if (!(Number.isInteger(v))) info[k].integer = false;
+        if (info[k].values.size < 200) info[k].values.add(String(v));
+      }
+    }
+    const arr = Object.values(info).map(o => ({ ...o, cardinality: o.values.size }));
+    return arr;
+  }
+
+  function populateSelectors(fieldInfo) {
+    const numFields = fieldInfo.filter(f => f.numeric).map(f => f.name).sort();
+    const catFields = fieldInfo.map(f => f.name).sort();
+
+    function fillSelect(id, options, selected) {
+      const el = document.getElementById(id);
+      el.innerHTML = '';
+      for (const opt of options) {
+        const o = document.createElement('option');
+        o.value = opt; o.textContent = opt; if (opt === selected) o.selected = true; el.appendChild(o);
+      }
+    }
+
+    // Reasonable defaults if present
+    const has = (n) => fieldInfo.some(f => f.name === n);
+    const dLineX = has('j') ? 'j' : (numFields[0] || '');
+    const dSeries = has('i') ? 'i' : (catFields[0] || '');
+    const dColor = has('k') ? 'k' : dSeries;
+
+    fillSelect('lineX', numFields, dLineX);
+    fillSelect('lineSeries', catFields, dSeries);
+    fillSelect('colorField', catFields, dColor);
+
+    // Update labels
+    document.getElementById('lblLineX').textContent = dLineX;
+    document.getElementById('lblSeries').textContent = dSeries;
+    document.getElementById('lblColor').textContent = dColor;
+  }
+
   function tidyForCsv(rows) {
-    const header = ["name","i","j","k","n","mean","median","p95","stddev","units"];
+    // dynamic header: base + any extra/meta fields
+    const base = ["name","i","j","k","i_ix","j_ix","k_ix","n","mean","median","p95","stddev","units"];
+    const known = new Set(base);
+    const extra = new Set();
+    for (const r of rows) for (const k of Object.keys(r)) if (!known.has(k)) extra.add(k);
+    const header = [...base, ...[...extra].sort()];
     const lines = [header.join(",")];
     for (const r of rows) {
-      lines.push([r.name,r.i,r.j,(r.k ?? ""),r.n,r.mean,r.median,r.p95,r.stddev,r.units].join(","));
+      const row = header.map(h => (r[h] !== undefined && r[h] !== null) ? String(r[h]) : "");
+      lines.push(row.join(","));
     }
     return lines.join("\n");
   }
 
-  function render(rows, opts) {
+  function channelType(rows, field) {
+    if (!rows.length || !field) return 'nominal';
+    const vals = rows.map(r => r[field]).filter(v => v !== null && v !== undefined);
+    const allNum = vals.every(v => typeof v === 'number');
+    return allNum ? 'quantitative' : 'nominal';
+  }
+  function isIntegerField(rows, field) {
+    if (!rows.length || !field) return false;
+    const vals = rows.map(r => r[field]).filter(v => v !== null && v !== undefined);
+    return vals.length > 0 && vals.every(v => typeof v === 'number' && Number.isInteger(v));
+  }
+
+  function render(rows, opts, enc) {
     const { metric, scale, units, nameFilter } = opts;
     const filtered = rows.filter(r => nameFilter ? r.name.includes(nameFilter) : true);
+    const statusEl = document.getElementById("status");
+
     if (filtered.length === 0) {
-      vegaEmbed("#heatmap", {data:{values:[]}, mark:"text", encoding:{}}, {actions:false});
-      vegaEmbed("#lines",   {data:{values:[]}, mark:"text", encoding:{}}, {actions:false});
-      document.getElementById("status").textContent = "No rows matched.";
+      vegaEmbed("#lines", {data:{values:[]}, mark:"text", encoding:{}}, {actions:false});
+      statusEl.textContent = "No rows matched.";
       return;
     }
+
     const unitLabel = units === "ns" ? "ns" : (units === "ms" ? "ms" : "μs");
     const title = `${metric} (${unitLabel})`;
-    const hasK = filtered.some(d => d.k !== null && d.k !== undefined);
 
-    // -------- Heatmap spec (facet by k when present)
-    let heat;
-    if (hasK) {
-      heat = {
-        $schema: "https://vega.github.io/schema/vega-lite/v5.json",
-        data: { values: filtered },
-        facet: { column: { field: "k", type: "ordinal", title: "k" } },
-        spec: {
-          mark: "rect",
-          width: { step: 36 }, height: { step: 36 },
-          encoding: {
-            x: { field: "i", type: "ordinal", title: "i" },
-            y: { field: "j", type: "ordinal", title: "j" },
-            color: {
-              field: metric, type: "quantitative", title,
-              scale: scale === "log" ? { type: "log" } : { type: "linear" }
-            },
-            tooltip: [
-              { field: "name", type: "nominal" },
-              { field: "i", type: "ordinal" },
-              { field: "j", type: "ordinal" },
-              { field: "k", type: "ordinal" },
-              { field: "n", type: "quantitative", title: "samples" },
-              { field: "mean", type: "quantitative", title: "mean ("+unitLabel+")", format: ".3f" },
-              { field: "median", type: "quantitative", title: "median ("+unitLabel+")", format: ".3f" },
-              { field: "p95", type: "quantitative", title: "p95 ("+unitLabel+")", format: ".3f" },
-              { field: "stddev", type: "quantitative", title: "sd ("+unitLabel+")", format: ".3f" }
-            ]
-          }
-        },
-        config: { view: { stroke: null } }
-      };
-    } else {
-      heat = {
-        $schema: "https://vega.github.io/schema/vega-lite/v5.json",
-        data: { values: filtered },
-        mark: "rect",
-        width: { step: 40 }, height: { step: 40 },
-        encoding: {
-          x: { field: "i", type: "ordinal", title: "i" },
-          y: { field: "j", type: "ordinal", title: "j" },
-          color: {
-            field: metric, type: "quantitative", title,
-            scale: scale === "log" ? { type: "log" } : { type: "linear" }
-          },
-          tooltip: [
-            { field: "name", type: "nominal" },
-            { field: "i", type: "ordinal" },
-            { field: "j", type: "ordinal" },
-            { field: "n", type: "quantitative", title: "samples" },
-            { field: "mean", type: "quantitative", title: "mean ("+unitLabel+")", format: ".3f" },
-            { field: "median", type: "quantitative", title: "median ("+unitLabel+")", format: ".3f" },
-            { field: "p95", type: "quantitative", title: "p95 ("+unitLabel+")", format: ".3f" },
-            { field: "stddev", type: "quantitative", title: "sd ("+unitLabel+")", format: ".3f" }
-          ]
-        },
-        config: { view: { stroke: null } }
-      };
-    }
+    // UI labels
+    document.getElementById('lblLineX').textContent = enc.lineX;
+    document.getElementById('lblSeries').textContent = enc.lineSeries;
+    document.getElementById('lblColor').textContent = enc.colorField;
 
-    // -------- Lines · time vs j (one line per i; color = k)
+    // -------- Lines · time vs selectable X (one line per series; color = chosen field)
     const dataForLines = filtered
       .filter(d => Number.isFinite(d[metric]) && (scale !== "log" || d[metric] > 0))
-      .sort((a, b) => (a.k ?? -1) - (b.k ?? -1) || (a.i - b.i) || (a.j - b.j)); // stable series order
+      .sort((a, b) => (cmpNullable(a[enc.colorField], b[enc.colorField]) || cmpNullable(a[enc.lineSeries], b[enc.lineSeries]) || cmpNullable(a[enc.lineX], b[enc.lineX])));
 
-    const lineColor = hasK
-      ? { field: "k", type: "nominal", title: "k" }
-      : { field: "i", type: "nominal", title: "i" }; // fallback when no k
+    const tickMinStep = isIntegerField(filtered, enc.lineX) ? 1 : undefined;
 
     const lines = {
       $schema: "https://vega.github.io/schema/vega-lite/v5.json",
       data: { values: dataForLines },
       mark: { type: "line", point: true, tooltip: true, opacity: 0.85 },
       width: 720,
-      height: 320,
+      height: 360,
       encoding: {
-        x: {
-          field: "j",
-          type: "quantitative",
-          title: "j",
-          axis: { tickMinStep: 1 }
-        },
-        y: {
-          field: metric,
-          type: "quantitative",
-          title,
-          scale: scale === "log" ? { type: "log" } : { type: "linear" }
-        },
-        color: lineColor,
-        detail: { field: "i" },                 // ensure separate path per i
-        order: { field: "j", type: "quantitative" },
+        x: { field: enc.lineX, type: channelType(filtered, enc.lineX), title: enc.lineX, axis: { tickMinStep } },
+        y: { field: metric, type: "quantitative", title, scale: scale === "log" ? { type: "log" } : { type: "linear" } },
+        color: { field: enc.colorField, type: "nominal", title: enc.colorField },
+        detail: { field: enc.lineSeries },
+        order: { field: enc.lineX, type: channelType(filtered, enc.lineX) },
         tooltip: [
           { field: "name",   type: "nominal" },
-          { field: "i",      type: "ordinal" },
-          { field: "j",      type: "quantitative" },
-          ...(hasK ? [{ field: "k", type: "ordinal" }] : []),
+          { field: enc.lineSeries, type: channelType(filtered, enc.lineSeries) },
+          { field: enc.lineX, type: channelType(filtered, enc.lineX) },
+          { field: enc.colorField, type: channelType(filtered, enc.colorField) },
           { field: metric,   type: "quantitative", title, format: ".3f" }
         ]
       }
     };
 
-    // Render with a catch to surface errors in the UI
     vegaEmbed("#lines", lines, { actions: false })
       .then(() => { /* ok */ })
-      .catch(e => {
-        document.getElementById("status").textContent = "Lines error: " + e.message;
-        console.error(e);
-      });
+      .catch(e => { statusEl.textContent = "Lines error: " + e.message; console.error(e); });
 
-    vegaEmbed("#heatmap", heat, { actions:false })
-      .then(() => { /* ok */ })
-      .catch(e => {
-        document.getElementById("status").textContent = "Heatmap error: " + e.message;
-        console.error(e);
-      });
-
-    document.getElementById("status").textContent = `${filtered.length} rows`;
+    statusEl.textContent = `${filtered.length} rows` + (metaStats.matched ? ` · meta matched: ${metaStats.matched}` : "");
   }
 
+  const cmpNullable = (a,b) => (a===b?0:(a==null?-1:(b==null?1:(a<b?-1:1))));
+
   // ---------- Wire up controls ----------
-  let baseRows = [];   // in seconds
-  let rows = [];       // with units applied
+  let baseRows = [];   // in seconds, parsed from criterion
+  let metaMap = null;  // optional meta mapping (by reportName)
+  let metaStats = { matched: 0 };
+  let rows = [];       // with meta merged and units applied
+  let fieldInfo = [];
+
+  function getMetric()  { return document.querySelector('input[name="metric"]:checked').value; }
+  function getScale()   { return document.querySelector('input[name="scale"]:checked').value; }
+  function getUnits()   { return document.querySelector('input[name="units"]:checked').value; }
+  function getNameFilter() { return document.getElementById('nameFilter').value.trim(); }
+
+  function currentOpts() {
+    return { metric: getMetric(), scale: getScale(), units: getUnits(), nameFilter: getNameFilter() };
+  }
+  function currentEncodings() {
+    return {
+      lineX: document.getElementById('lineX').value,
+      lineSeries: document.getElementById('lineSeries').value,
+      colorField: document.getElementById('colorField').value,
+    };
+  }
+
+  function refreshDataViews() {
+    const units = getUnits();
+    rows = withUnits(baseRows, units);
+    if (metaMap) {
+      const res = mergeMeta(rows, metaMap);
+      rows = res.rows;
+      metaStats = { matched: res.matched };
+    } else {
+      metaStats = { matched: 0 };
+    }
+    fieldInfo = discoverFields(rows);
+    populateSelectors(fieldInfo);
+    render(rows, currentOpts(), currentEncodings());
+  }
 
   async function loadFromFile(file) {
     const text = await file.text();
     const json = JSON.parse(text);
-    baseRows = parseCriterionJSON(json[2]);
-    rows = withUnits(baseRows, getUnits());
-    render(rows, currentOpts());
+    const normalized = Array.isArray(json) ? (Array.isArray(json[2]) ? json[2] : json) : json;
+    baseRows = parseCriterionJSON(normalized);
+    refreshDataViews();
   }
 
   async function loadDefaultJson() {
     const res = await fetch("bench.json", {cache:"no-store"});
     if (!res.ok) throw new Error("bench.json not found next to this file");
     const json = await res.json();
-    baseRows = parseCriterionJSON(json[2]);
-    rows = withUnits(baseRows, getUnits());
-    render(rows, currentOpts());
+    const normalized = Array.isArray(json) ? (Array.isArray(json[2]) ? json[2] : json) : json;
+    baseRows = parseCriterionJSON(normalized);
+    try { await loadMetaDefaultJson(/*silent*/true); } catch (_) {}
+    refreshDataViews();
   }
 
-  function getMetric() {
-    return document.querySelector('input[name="metric"]:checked').value;
+  async function loadMetaFromFile(file) {
+    const text = await file.text();
+    metaMap = JSON.parse(text);
+    refreshDataViews();
   }
-  function getScale() {
-    return document.querySelector('input[name="scale"]:checked').value;
-  }
-  function getUnits() {
-    return document.querySelector('input[name="units"]:checked').value;
-  }
-  function currentOpts() {
-    return {
-      metric: getMetric(),
-      scale:  getScale(),
-      units:  getUnits(),
-      nameFilter: document.getElementById("nameFilter").value.trim()
-    };
+
+  async function loadMetaDefaultJson(silent=false) {
+    let res = await fetch("bench-artifacts/applyCmd5V/meta.json", {cache:"no-store"});
+    if (!res.ok) {
+      res = await fetch("bench-artifacts/applyCmd5V/meta.json", {cache:"no-store"});
+    }
+    if (!res.ok) { if (silent) return; throw new Error("meta.json not found in default locations"); }
+    metaMap = await res.json();
   }
 
   document.getElementById("file").addEventListener("change", (e) => {
@@ -350,15 +429,30 @@
     loadDefaultJson().catch(err => alert(err.message));
   });
 
+  document.getElementById("metaFile").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadMetaFromFile(f).catch(err => alert(err.message));
+  });
+  document.getElementById("loadMetaDefault").addEventListener("click", () => {
+    loadMetaDefaultJson().then(refreshDataViews).catch(err => alert(err.message));
+  });
+
   for (const id of ["metric","scale","units"]) {
     document.querySelectorAll(`input[name="${id}"]`).forEach(el => {
-      el.addEventListener("change", () => {
-        if (id === "units") rows = withUnits(baseRows, getUnits());
-        render(rows, currentOpts());
-      });
+      el.addEventListener("change", () => { refreshDataViews(); });
     });
   }
-  document.getElementById("nameFilter").addEventListener("input", () => render(rows, currentOpts()));
+  document.getElementById("nameFilter").addEventListener("input", () => render(rows, currentOpts(), currentEncodings()));
+
+  for (const id of ["lineX","lineSeries","colorField"]) {
+    document.getElementById(id).addEventListener("change", () => {
+      render(rows, currentOpts(), currentEncodings());
+    });
+  }
+  document.getElementById("resetEncodings").addEventListener("click", () => {
+    populateSelectors(fieldInfo);
+    render(rows, currentOpts(), currentEncodings());
+  });
 
   document.getElementById("downloadCsv").addEventListener("click", () => {
     if (!rows.length) return;
@@ -370,7 +464,10 @@
   });
 
   // Render empty state
-  render([], currentOpts());
+  (function initEmpty(){
+    populateSelectors([{name:'i',numeric:true,integer:true,values:new Set(["0"])}, {name:'j',numeric:true,integer:true,values:new Set(["0"])}, {name:'k',numeric:true,integer:true,values:new Set(["0"]) }]);
+    render([], { metric:'mean', scale:'linear', units:'us', nameFilter:'' }, currentEncodings());
+  })();
 </script>
 </body>
 </html>

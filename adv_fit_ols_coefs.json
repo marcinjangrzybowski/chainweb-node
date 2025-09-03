@@ -1,0 +1,39 @@
+{
+  "intercept": -6.229927588593324,
+  "intercept_se": 0.08882924477632521,
+  "coefficients": {
+    "bytesDecimals": 0.0,
+    "bytesHashHexes": 8.005964710826661e-08,
+    "bytesStrings": 5.835828874656449e-08,
+    "decimals": 0.0,
+    "hashHexes": 0.0006965107622464928,
+    "lists": -0.00027918653160398995,
+    "strings": 0.0006443984332218306
+  },
+  "coef_se": {
+    "bytesDecimals": NaN,
+    "bytesHashHexes": 8.514641470377094e-08,
+    "bytesStrings": 4.384937220034381e-08,
+    "decimals": NaN,
+    "hashHexes": 0.0001600786669263466,
+    "lists": 9.523065835886696e-05,
+    "strings": 0.0001434230267972233
+  },
+  "r2": -1.4044594333137348,
+  "n": 216,
+  "p": 7,
+  "rank_features": 5,
+  "cond_features": 16.91394261873168,
+  "logy": true,
+  "used_features": [
+    "bytesHashHexes",
+    "bytesStrings",
+    "hashHexes",
+    "lists",
+    "strings"
+  ],
+  "constant_features": [
+    "bytesDecimals",
+    "decimals"
+  ]
+}

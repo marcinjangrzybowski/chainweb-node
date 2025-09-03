@@ -1,0 +1,13 @@
+{
+  "r2": 0.9725700246989293,
+  "coefficients": {
+    "intercept": 9.364681961569027e-08,
+    "bytesHashHexes": -7.261502784971987e-06,
+    "bytesStrings": 3.6444774354985496e-06
+  },
+  "se": {
+    "intercept": 1.6012376488770843e-09,
+    "bytesHashHexes": 1.243695692834119e-07,
+    "bytesStrings": 6.190126241726162e-08
+  }
+}

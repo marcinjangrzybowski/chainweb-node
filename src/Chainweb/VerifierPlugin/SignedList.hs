@@ -2,6 +2,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
+
 --
 -- The plugin expects the proof value to be structured as follows:
 --
@@ -21,9 +22,10 @@
 --
 -- If any check fails, the transaction aborts with a VerifierError.
 
-module Chainweb.VerifierPlugin.SignedList (plugin) where
+module Chainweb.VerifierPlugin.SignedList
+   (plugin,parseHashList,hashListByteLen,hashListStats,HashListStats(..)) where
 
-import Control.Monad (unless, guard)
+import Control.Monad (unless, guard,(<=<),foldM)
 import Control.Monad.Except
 import Data.Function ((&))
 
@@ -51,10 +53,9 @@ import Pact.Core.Errors (VerifierError(..))
 import Pact.Types.PactValue
 import Pact.Types.Capability (SigCapability(..))
 import Pact.Types.Exp (Literal(..))
-import Pact.Types.Term (objectMapToListWith)
-import Pact.Types.Gas
+import Pact.Types.Term (objectMapToListWith,MilliGas(..))
 
-import Chainweb.VerifierPlugin (VerifierPlugin(..), chargeGas)
+import Chainweb.VerifierPlugin (VerifierPlugin(..), chargeMilliGas)
 
 import Data.STRef
 import Control.Monad.ST
@@ -64,18 +65,18 @@ import Control.Monad.ST
 -- Gas Charging Parameters
 --------------------------------------------------------------------------------
 data GasParams = GasParams
-  { baseGas             :: Gas  -- Initial validation gas cost
-  , perItemGas          :: Gas  -- Gas per message part / decoded chunk
-  , hashedByteGas       :: Gas  -- Gas per byte hashed
-  , sigVerificationGas  :: Gas  -- Fixed cost for signature verification
+  { baseGas             :: MilliGas  -- Initial validation gas cost
+  , perItemGas          :: MilliGas  -- Gas per message part / decoded chunk
+  , hashedByteGas       :: MilliGas  -- Gas per byte hashed
+  , sigVerificationGas  :: MilliGas  -- Fixed cost for signature verification
   }
 
 gasParams :: GasParams
 gasParams = GasParams
-  { baseGas             = 0
-  , perItemGas          = 5
-  , hashedByteGas       = 2
-  , sigVerificationGas  = 10
+  { baseGas             = MilliGas 0
+  , perItemGas          = MilliGas 0
+  , hashedByteGas       = MilliGas 0
+  , sigVerificationGas  = MilliGas 0
   }
 
 --------------------------------------------------------------------------------
@@ -124,7 +125,7 @@ parseHashListNode = \case
 --------------------------------------------------------------------------------
 foldHashList
   :: forall s. GasParams
-  -> STRef s Gas
+  -> STRef s MilliGas
   -> HashList
   -> ExceptT VerifierError (ST s) (BS.ByteString, PactValue)
 foldHashList gp gasRef = \case
@@ -140,20 +141,20 @@ foldHashList gp gasRef = \case
     (chunks, strippedNodes) <- unzip <$> traverse foldNode nodes
     let concatenated = BS.concat chunks
     -- charge by hashed bytes
-    chargeGas gasRef ((BS.length concatenated) `stimes` (hashedByteGas gp))
+    chargeMilliGas gasRef ((BS.length concatenated) `stimes` (hashedByteGas gp))
     pure (hashSHA3 concatenated, PList (V.catMaybes $ V.fromList strippedNodes))
 
   where
     foldNode :: HashListNode -> ExceptT VerifierError (ST s) (BS.ByteString, Maybe PactValue)
     foldNode (HLNString t) = do
       -- UTF-8 encoding under gas
-      chargeGas gasRef (perItemGas gp)
+      chargeMilliGas gasRef (perItemGas gp)
       let bs = TextEnc.encodeUtf8 t
       pure (bs, Just (PLiteral (LString t)))
 
     foldNode (HLNDecimal d) = do
       -- Decimal rendered then UTF-8 encoded under gas
-      chargeGas gasRef (perItemGas gp)
+      chargeMilliGas gasRef (perItemGas gp)
       let bs = TextEnc.encodeUtf8 (Text.pack (show d))
       pure (bs, Just (PLiteral (LDecimal d)))
 
@@ -171,10 +172,10 @@ foldHashList gp gasRef = \case
 
 -- Hex decode helper that charges per item (we already charge by bytes when hashing)
 decodeHexCharged
-  :: STRef s Gas -> GasParams -> Text
+  :: STRef s MilliGas -> GasParams -> Text
   -> ExceptT VerifierError (ST s) BS.ByteString
 decodeHexCharged gasRef gp hexTxt = do
-  chargeGas gasRef (perItemGas gp)
+  chargeMilliGas gasRef (perItemGas gp)
   case hexToBS (TextEnc.encodeUtf8 hexTxt) of
     Just bs -> pure bs
     Nothing -> throwError $ VerifierError $ "Malformed hex encoding: " <> hexTxt
@@ -187,7 +188,7 @@ plugin = VerifierPlugin $ \_ proof caps gasRef -> do
   let gp = gasParams
 
   -- Base gas cost
-  chargeGas gasRef (baseGas gp)
+  chargeMilliGas gasRef (baseGas gp)
 
   -- Extract and validate capability arguments
   (capArgs :: [PactValue]) <- case Set.toList caps of
@@ -217,7 +218,7 @@ plugin = VerifierPlugin $ \_ proof caps gasRef -> do
        <> Text.pack (show capMsgParts)
 
    -- Signature verification
-   chargeGas gasRef (sigVerificationGas gp)
+   chargeMilliGas gasRef (sigVerificationGas gp)
 
    let sigHexBS = TextEnc.encodeUtf8 sigTxt
        pkHexBS  = TextEnc.encodeUtf8 pubKeyTxt
@@ -266,3 +267,116 @@ decompressPublicKey cKey =
 
 hexToBS :: BS.ByteString -> Maybe BS.ByteString
 hexToBS = either (const Nothing) Just . B16.decodeBase16Untyped
+
+-- | Total number of bytes that 'foldHashList' would concatenate (or pass through).
+-- Counting rules:
+--   • HLNString t   → UTF-8 length of t
+--   • HLNDecimal d  → UTF-8 length of (show d)
+--   • HLNHashHex h  → length of decoded hex bytes (validates hex)
+--   • HLNList xs    → sum of children
+--   • HLHashHex h   → length of decoded hex bytes (top-level precomputed digest)
+-- Returns Left if any hex is malformed.
+hashListByteLen :: HashList -> Either Text Int
+hashListByteLen = goHL
+  where
+    goHL :: HashList -> Either Text Int
+    goHL (HLHashHex t) = decodedLen t
+    goHL (HLList ns)   = fmap sum (traverse goNode ns)
+
+    goNode :: HashListNode -> Either Text Int
+    goNode (HLNString t)  = Right (BS.length (TextEnc.encodeUtf8 t))
+    goNode (HLNDecimal d) = Right (BS.length (TextEnc.encodeUtf8 (Text.pack (show d))))
+    goNode (HLNHashHex t) = decodedLen t
+    goNode (HLNList ns)   = fmap sum (traverse goNode ns)
+
+    decodedLen :: Text -> Either Text Int
+    decodedLen t =
+      case hexToBS (TextEnc.encodeUtf8 t) of
+        Just bs -> Right (BS.length bs)
+        Nothing -> Left $ "Malformed hex encoding: " <> t
+-- | Counts + byte sizes for a 'HashList'.
+-- Byte semantics match 'foldHashList':
+--   • strings → UTF-8 bytes of the text
+--   • decimals → UTF-8 bytes of 'show'
+--   • hashHexes → decoded hex byte length
+--   • topHash (HLHashHex) → decoded hex byte length (not included in hashed total)
+data HashListStats = HashListStats
+  { nStrings         :: !Int
+  , nDecimals        :: !Int
+  , nHashHexes       :: !Int
+  , nLists           :: !Int
+  , nTopHash         :: !Int          -- 1 iff top-level is HLHashHex
+  , nTotalNodes      :: !Int          -- strings + decimals + hashHexes + lists
+
+  , bytesStrings     :: !Int          -- sum of UTF-8 lengths of all HLNString
+  , bytesDecimals    :: !Int          -- sum of UTF-8 lengths of 'show d' for HLNDecimal
+  , bytesHashHexes   :: !Int          -- sum of decoded bytes for internal HLNHashHex
+  , bytesTopHash     :: !Int          -- decoded bytes of top-level HLHashHex (if any)
+
+  , bytesHashedTotal :: !Int          -- bytesStrings + bytesDecimals + bytesHashHexes
+  } deriving (Eq, Show)
+
+-- | Extended stats: node counts + per-atom byte sizes.
+-- Returns Left if any hex blob is malformed.
+hashListStats :: HashList -> Either Text HashListStats
+hashListStats = finalize <=< goHL
+  where
+    zero :: HashListStats
+    zero = HashListStats
+      { nStrings = 0, nDecimals = 0, nHashHexes = 0, nLists = 0, nTopHash = 0, nTotalNodes = 0
+      , bytesStrings = 0, bytesDecimals = 0, bytesHashHexes = 0, bytesTopHash = 0
+      , bytesHashedTotal = 0
+      }
+
+    plus :: HashListStats -> HashListStats -> HashListStats
+    plus a b = HashListStats
+      { nStrings         = nStrings a      + nStrings b
+      , nDecimals        = nDecimals a     + nDecimals b
+      , nHashHexes       = nHashHexes a    + nHashHexes b
+      , nLists           = nLists a        + nLists b
+      , nTopHash         = nTopHash a      + nTopHash b
+      , nTotalNodes      = 0
+      , bytesStrings     = bytesStrings a  + bytesStrings b
+      , bytesDecimals    = bytesDecimals a + bytesDecimals b
+      , bytesHashHexes   = bytesHashHexes a + bytesHashHexes b
+      , bytesTopHash     = bytesTopHash a  + bytesTopHash b
+      , bytesHashedTotal = 0
+      }
+
+    finalize :: HashListStats -> Either Text HashListStats
+    finalize s = Right s
+      { nTotalNodes      = nStrings s + nDecimals s + nHashHexes s + nLists s
+      , bytesHashedTotal = bytesStrings s + bytesDecimals s + bytesHashHexes s
+      }
+
+    goHL :: HashList -> Either Text HashListStats
+    goHL (HLHashHex t) = do
+      n <- decodedLen t
+      pure zero { nTopHash = 1, bytesTopHash = n }
+
+    goHL (HLList ns) =
+      foldM step zero ns
+      where
+        step acc node = do
+          s <- goNode node
+          pure (plus acc s)
+
+    goNode :: HashListNode -> Either Text HashListStats
+    goNode (HLNString t) =
+      let n = BS.length (TextEnc.encodeUtf8 t)
+      in  Right zero { nStrings = 1, bytesStrings = n }
+    goNode (HLNDecimal d) =
+      let n = BS.length (TextEnc.encodeUtf8 (Text.pack (show d)))
+      in  Right zero { nDecimals = 1, bytesDecimals = n }
+    goNode (HLNHashHex t) = do
+      n <- decodedLen t
+      pure zero { nHashHexes = 1, bytesHashHexes = n }
+    goNode (HLNList xs) = do
+      s <- goHL (HLList xs)
+      pure s { nLists = nLists s + 1 }  -- count the list node itself
+
+    decodedLen :: Text.Text -> Either Text.Text Int
+    decodedLen t =
+      case hexToBS (TextEnc.encodeUtf8 t) of
+        Just bs -> Right (BS.length bs)
+        Nothing -> Left $ "Malformed hex encoding: " <> t

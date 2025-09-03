@@ -508,6 +508,7 @@ library chainweb-test-utils
         Chainweb.Test.Pact4.VerifierPluginTest.Transaction.Utils
         Chainweb.Test.Pact4.VerifierPluginTest.Unit
         Chainweb.Test.Pact5.CmdBuilder
+        Chainweb.Test.Pact5.VerifierCmdBuilder
         Chainweb.Test.Pact5.Utils
         Chainweb.Test.RestAPI.Client_
         Chainweb.Test.RestAPI.Utils
@@ -868,6 +869,7 @@ benchmark bench
     other-modules:
         Chainweb.MempoolBench
         Chainweb.Pact.Backend.ApplyCmd
+        Chainweb.Pact.Backend.Verifier
         Chainweb.Pact.Backend.Bench
         Chainweb.Pact.Backend.ForkingBench
         Chainweb.Pact.Backend.PactService

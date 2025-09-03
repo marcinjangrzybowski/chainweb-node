@@ -235,6 +235,7 @@ runVerifiers txCtx cmd = do
           -- rounding error.
           -- In that case we do not charge gas at all.
           --
+          -- liftIO $ putStrLn $ (show initGasRemaining) ++ " " ++ show (gasToMilliGas (Gas verifierGasRemaining))
           when (gasToMilliGas (Gas verifierGasRemaining) < initGasRemaining) $
             chargeGas noInfo $ GAConstant $ MilliGas $ coerce initGasRemaining - coerce (gasToMilliGas (Gas verifierGasRemaining))
 
